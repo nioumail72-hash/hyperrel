@@ -86,13 +86,14 @@ ScrollTrigger.create({ start: 80, onUpdate: (s) => $('#nav').classList.toggle('s
 // Studio
 const studio = new Studio();
 studio.onClose = () => lenis.start();
-const launch = (demo) => { lenis.stop(); studio.open({ demo }); };
-$$('[data-open]').forEach((b) => b.addEventListener('click', () => launch(false)));
-$$('[data-demo]').forEach((b) => b.addEventListener('click', () => launch(true)));
+const launch = (opts) => { lenis.stop(); studio.open(opts); };
+$$('[data-open]').forEach((b) => b.addEventListener('click', () => launch({})));
+$$('[data-photo]').forEach((b) => b.addEventListener('click', () => launch({ photo: true })));
 
-// Paramètres d'URL : ?studio=1 / ?demo=1 ouvrent directement le studio (liens partagés, tests)
+// Paramètres d'URL : ?studio=1 (caméra) · ?photo=1 (sur une photo) · ?demo=1 (mannequin simulé, développement)
 const q = new URLSearchParams(location.search);
-if (q.has('demo')) launch(true);
-else if (q.has('studio')) launch(false);
+if (q.has('demo')) launch({ demo: true });
+else if (q.has('photo')) launch({ photo: true });
+else if (q.has('studio')) launch({});
 
 window.__hyperrel = studio; // pratique pour le débogage

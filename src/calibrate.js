@@ -250,10 +250,11 @@ export class Calibrator {
         ${skin ? `<div class="cal-skin"><i style="background:${skin.hex}"></i><div><b>${LABEL[skin.depth]} · ${LABEL[skin.tone]}</b><small>Estimation indicative d'après tes joues — l'éclairage change tout.</small></div></div>
         <div class="cal-pal"><span>Couleurs qui te vont, d'après cette estimation</span><div>${skin.palette.map((c) => `<i style="background:${c}"></i>`).join('')}</div></div>` : ''}
         ${size ? `<div class="cal-size"><b>Taille indicative : ${size.size}</b><small>Épaules ≈ ${size.cm} cm (±3 cm). Vérifie toujours le tableau du vendeur.</small></div>` : ''}
-        <div class="cal-actions"><button class="btn ghost" id="cal-redo">Refaire</button><button class="btn" id="cal-go">Essayer maintenant →</button></div>
+        <div class="cal-actions"><button class="btn ghost" id="cal-redo">Refaire</button><button class="btn ghost" id="cal-photo">Sur ma photo</button><button class="btn" id="cal-go">En direct →</button></div>
       </div>`;
     gsap.from('#cal-res > *', { y: 16, opacity: 0, duration: 0.5, stagger: 0.07, ease: 'power3.out' });
     $('#cal-redo', this.root).onclick = () => this.startRun();
     $('#cal-go', this.root).onclick = () => { this.close(); this.api.onDone(result); };
+    $('#cal-photo', this.root).onclick = () => { this.close(); this.api.onDone(result, { photo: true }); };
   }
 }

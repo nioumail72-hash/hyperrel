@@ -41,7 +41,7 @@ export class Studio {
   }
 
   // ───────────────────────── ouverture / fermeture ─────────────────────────
-  async open({ demo = false } = {}) {
+  async open({ demo = false, photo = false } = {}) {
     this.root.hidden = false;
     document.body.classList.add('studio-open');
     gsap.fromTo(this.root, { clipPath: 'circle(0% at 50% 85%)' }, { clipPath: 'circle(150% at 50% 85%)', duration: 0.9, ease: 'power3.inOut' });
@@ -51,6 +51,7 @@ export class Studio {
       if (!this.stage) this.stage = new Stage($('#stage'));
       if (!this.items.size) await this.loadCatalog();
       if (demo) await this.startDemo();
+      else if (photo) await this.startPhoto();
       else await this.startCamera();
     } catch (e) {
       console.error(e);
@@ -92,8 +93,8 @@ export class Studio {
   fail(e) {
     this.setLoader(e.userMessage || 'Impossible de démarrer.', 0);
     const a = $('#loader-actions');
-    a.innerHTML = `<button class="btn" id="ld-demo">Essayer en mode démo</button><button class="btn ghost" id="ld-retry">Réessayer</button>`;
-    $('#ld-demo').onclick = () => this.open({ demo: true });
+    a.innerHTML = `<button class="btn" id="ld-photo">Essayer sur une photo</button><button class="btn ghost" id="ld-retry">Réessayer</button>`;
+    $('#ld-photo').onclick = () => this.open({ photo: true });
     $('#ld-retry').onclick = () => this.open();
   }
 
@@ -121,17 +122,58 @@ export class Studio {
     this.stage.setMirror(true);
     this.gest.mirror = true;
 
-    this.setLoader('Chargement de l’IA (corps, visage, mains)…', 0.45);
+    try { await this.ensureVision(); } catch (e) { this.stopStream(); throw e; }
+    if (!this.vision.hand) toast('Gestes de la main indisponibles — la souris/le doigt fonctionnent.');
+  }
+
+  /** Charge (ou recharge après un échec) les modèles IA. */
+  async ensureVision() {
+    if (this.vision && !this.vision.ready) this.vision = null;
     if (!this.vision) {
+      this.setLoader('Chargement de l’IA (corps, visage, mains)…', 0.45);
       this.vision = new Vision();
       let done = 0;
       await this.vision.init(() => this.setLoader('Chargement de l’IA…', 0.45 + 0.15 * ++done));
     }
     if (!this.vision.ready) {
-      this.stopStream();
       throw Object.assign(new Error('models'), { userMessage: 'Les modèles IA n’ont pas pu être chargés (connexion ?).' });
     }
-    if (!this.vision.hand) toast('Gestes de la main indisponibles — la souris/le doigt fonctionnent.');
+  }
+
+  /** Essayage sur une photo de la personne (galerie ou selfie) : pas de caméra en direct. */
+  async startPhoto() {
+    this.stopStream();
+    this.source = 'photo';
+    this.stage.setMirror(false);
+    await this.ensureVision();
+    this.hideLoader();
+    if (!this.photo) this.showPhotoPicker();
+  }
+
+  showPhotoPicker(msg = '') {
+    $('#photo-msg').textContent = msg;
+    $('#photo-pick').hidden = false;
+  }
+
+  async usePhoto(file) {
+    const msg = $('#photo-msg');
+    msg.textContent = 'Analyse de la photo…';
+    try {
+      await this.ensureVision();
+      const canvas = await imageFromBlob(file);
+      const r = await this.vision.still(canvas);
+      if (!r.pose && !r.face) { msg.textContent = 'Je ne vois personne sur cette photo. Essaie une photo de face, bien éclairée.'; return; }
+      this.photo = { canvas, pose: r.pose?.lm || null, face: r.face?.lm || null };
+      this.setSourceMode('photo', { mirror: false });
+      $('#photo-pick').hidden = true;
+      this.hideLoader();
+      if (this.mode === 'garment' && !r.pose) toast('Corps non détecté : essaie une photo plus en retrait, ou passe aux perruques.');
+      else if (this.mode === 'wig' && !r.face) toast('Visage non détecté : essaie une photo de face.');
+      else toast('Photo prête — choisis un article, glisse pour tourner');
+    } catch (e) {
+      console.warn(e);
+      msg.textContent = e.userMessage || 'Photo illisible, essaie une autre image.';
+    }
   }
 
   async startDemo() {
@@ -395,32 +437,37 @@ export class Studio {
   }
 
   // ───────────────────────── mode photo (modèle réel) ─────────────────────────
-  setSourceMode(mode) {
+  setSourceMode(mode, { mirror } = {}) {
+    const btn = $('#btn-photo');
     if (mode === 'photo') {
-      if (!this.photo) { toast('Fais d’abord le calibrage pour créer ton modèle'); return this.openCalib(); }
+      if (!this.photo) { this.showPhotoPicker(); return; }
       this.source = 'photo';
       const c = this.photo.canvas;
       this.stage.setSource({ el: c, kind: 'canvas', w: c.width, h: c.height });
-      this.stage.bgTex.needsUpdate = true;
-      this.srcPrev = null;
+      if (mirror !== undefined) this.stage.setMirror(mirror);
       this.gest.stop();
-      $('#btn-photo').classList.add('on');
-      toast('Mode photo : essaie sur ton modèle, fais tourner au doigt/souris');
-    } else if (this.stream) {
-      this.source = 'live';
-      this.stage.setSource({ el: this.video, kind: 'video', w: this.video.videoWidth, h: this.video.videoHeight });
-      $('#btn-photo').classList.remove('on');
+      btn.classList.add('on'); btn.textContent = 'Caméra';
+    } else if (this.stream || !this.mock) {
+      btn.classList.remove('on'); btn.textContent = 'Ma photo';
+      if (this.stream) {
+        this.source = 'live';
+        this.stage.setSource({ el: this.video, kind: 'video', w: this.video.videoWidth, h: this.video.videoHeight });
+        this.stage.setMirror(true);
+      } else {
+        this.setLoader('Démarrage de la caméra…', 0.2);
+        this.startCamera().then(() => this.hideLoader()).catch((e) => { this.hideLoader(); toast(e.userMessage || 'Caméra indisponible'); });
+      }
     } else if (this.mock) {
       this.source = 'demo';
       this.stage.setSource({ el: this.mock.canvas, kind: 'canvas', w: this.mock.w, h: this.mock.h });
-      $('#btn-photo').classList.remove('on');
+      btn.classList.remove('on'); btn.textContent = 'Ma photo';
     }
   }
 
   // ───────────────────────── calibrage ─────────────────────────
   openCalib() {
     if (this.source === 'demo') { toast('Le calibrage demande la caméra.'); return; }
-    this.setSourceMode('live');
+    if (this.source === 'photo' || !this.stream) { toast('Le calibrage se fait avec la caméra en direct.'); this.setSourceMode('live'); return; }
     this.calib.open(this.mode === 'wig' ? 'face' : 'upper');
   }
 
@@ -456,8 +503,9 @@ export class Studio {
       flash: () => gsap.fromTo($('#flash'), { opacity: 0.9 }, { opacity: 0, duration: 0.45 }),
       onModeChosen: (m) => this.setMode(m === 'face' ? 'wig' : 'garment'),
       onCancel: () => {},
-      onDone: (res) => {
+      onDone: (res, opt) => {
         this.photo = res.shots[0] || null;
+        if (opt?.photo && this.photo) this.setSourceMode('photo');
         this.cal = res;
         if (res.skin) {
           jset(LS.cal, { skin: res.skin, size: res.size, mode: res.mode });
@@ -471,6 +519,11 @@ export class Studio {
     $$('#mode-seg button').forEach((b) => (b.onclick = () => this.setMode(b.dataset.mode)));
     $('#btn-mirror').onclick = () => { this.stage.setMirror(!this.stage.mirror); this.gest.mirror = this.stage.mirror; };
     $('#btn-photo').onclick = () => this.setSourceMode(this.source === 'photo' ? 'live' : 'photo');
+    const onPhoto = async (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) await this.usePhoto(f); };
+    $('#photo-file').onchange = onPhoto;
+    $('#photo-selfie').onchange = onPhoto;
+    $('#photo-close').onclick = () => { $('#photo-pick').hidden = true; };
+    $('#btn-newphoto').onclick = () => this.showPhotoPicker();
     $('#btn-shot').onclick = () => this.shoot();
     $('#btn-recal').onclick = () => this.openCalib();
     $('#btn-scan').onclick = () => this.setScanning(!this.scanning);
@@ -611,8 +664,10 @@ export class Studio {
       if (this.scanning) this.colorSense.update(this.video, now);
     } else if (this.source === 'demo') {
       frame = this.frame = this.mock.frame(now);
-    } else if (this.source === 'photo' && this.photo) {
-      frame = { pose: this.photo.pose ? { lm: this.photo.pose } : null, face: this.photo.face ? { lm: this.photo.face } : null };
+    } else if (this.source === 'photo') {
+      frame = this.photo
+        ? { pose: this.photo.pose ? { lm: this.photo.pose } : null, face: this.photo.face ? { lm: this.photo.face } : null }
+        : { pose: null, face: null };
     }
     this.calib.update(now);
     this.stage.update(frame);

@@ -68,6 +68,26 @@ export class Vision {
 
   get ready() { return !!(this.pose || this.face); }
 
+  /** Détecte corps + visage sur une photo fixe (mode IMAGE), puis remet les modèles en mode vidéo. */
+  async still(canvas) {
+    const out = { pose: null, face: null };
+    const run = async (lm, pick) => {
+      if (!lm) return null;
+      try {
+        await lm.setOptions({ runningMode: 'IMAGE' });
+        return pick(lm.detect(canvas));
+      } catch (e) {
+        console.warn('[vision] photo', e);
+        return null;
+      } finally {
+        try { await lm.setOptions({ runningMode: 'VIDEO' }); } catch { /* ignoré */ }
+      }
+    };
+    out.pose = await run(this.pose, (r) => (r.landmarks?.[0] ? { lm: r.landmarks[0] } : null));
+    out.face = await run(this.face, (r) => (r.faceLandmarks?.[0] ? { lm: r.faceLandmarks[0] } : null));
+    return out;
+  }
+
   /** Un seul modèle par image (tourniquet) pour tenir 30 i/s sur mobile. */
   process(video, now, want) {
     this.n++;

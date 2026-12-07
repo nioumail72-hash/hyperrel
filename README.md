@@ -11,7 +11,7 @@ npm install
 npm run dev        # http://localhost:3000  (Vite en middleware + API)
 ```
 
-La caméra exige HTTPS, sauf sur `localhost`. Pas de webcam ? Ouvre `http://localhost:3000/?demo=1` : un mannequin simulé permet de tester tout le reste.
+La caméra exige HTTPS, sauf sur `localhost`. Pas de webcam ? Ouvre `http://localhost:3000/?demo=1` (développement) : un mannequin simulé. Pour une vraie personne sans caméra en direct : `?photo=1` (essayage sur une photo).
 
 `npm run build` puis `npm start` pour la version de production.
 

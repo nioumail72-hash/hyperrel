@@ -30,9 +30,9 @@
         <p class="lead">Vêtements, perruques, tresses : ils se posent sur ton corps et ton visage, en direct, depuis ton navigateur. Pas d’appli, pas d’inscription, tes photos restent sur ton téléphone.</p>
         <div class="cta">
           <button class="btn big magnetic" data-open>Lancer l’essayage <span aria-hidden="true">→</span></button>
-          <button class="btn big ghost magnetic" data-demo>Voir la démo</button>
+          <button class="btn big ghost magnetic" data-photo>Essayer sur une photo</button>
         </div>
-        <p class="fine">Caméra requise · fonctionne sur téléphone et ordinateur</p>
+        <p class="fine">Caméra en direct ou simple photo de toi · téléphone et ordinateur</p>
       </div>
       <div class="hero-art" id="hero-art" aria-hidden="true">
         <div class="float f1"><img alt="" data-art="afro" /></div>
@@ -88,7 +88,7 @@
         <button data-mode="wig">Perruques</button>
       </div>
       <div class="st-actions">
-        <button id="btn-photo" class="ico txt" title="Essayer sur mes photos">Photo</button>
+        <button id="btn-photo" class="ico txt" title="Essayer sur ma photo / revenir à la caméra">Ma photo</button>
         <button id="btn-mirror" class="ico" title="Miroir" aria-label="Miroir">⇋</button>
         <button id="btn-shot" class="shutter" aria-label="Prendre une photo"><i></i></button>
       </div>
@@ -105,6 +105,18 @@
         </div>
         <div id="loader" class="loader" hidden>
           <div class="ld-in"><div class="ld-logo">hyper<b>rel</b></div><p id="loader-text">Démarrage…</p><div id="loader-bar" class="bar"><i></i></div><div id="loader-actions" class="ld-actions"></div></div>
+        </div>
+        <div id="photo-pick" class="photo-pick" hidden>
+          <div class="cal-card">
+            <h2>Ta photo<span class="dot">.</span></h2>
+            <p>Une photo de toi, de face : à mi-corps ou en pied pour les vêtements, visage bien visible pour les perruques. Elle est analysée sur ton appareil et n’est jamais envoyée.</p>
+            <div class="cal-actions">
+              <label class="btn ghost">🖼 Galerie<input id="photo-file" type="file" accept="image/*" hidden /></label>
+              <label class="btn">📷 Selfie<input id="photo-selfie" type="file" accept="image/*" capture="user" hidden /></label>
+            </div>
+            <p class="muted" id="photo-msg"></p>
+            <button class="btn small ghost" id="photo-close">Fermer</button>
+          </div>
         </div>
         <div id="toast" class="toast" role="status" aria-live="polite"></div>
         <div class="gesture-help"><span>🤏 pincer + glisser = tourner</span><span>🖐 balayer = suivant</span><span>✊ 1 s = photo</span></div>
@@ -133,6 +145,7 @@
             <button class="btn small ghost" id="btn-yaw">Remettre de face</button>
             <button class="btn small ghost" id="btn-spin">Faire tourner ↻</button>
             <button class="btn small ghost" id="btn-compare">Maintenir : sans l’article</button>
+            <button class="btn small ghost" id="btn-newphoto">Changer de photo</button>
             <button class="btn small ghost" id="btn-recal">Recalibrer</button>
           </div>
         </div>
