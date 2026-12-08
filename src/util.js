@@ -1,4 +1,3 @@
-import * as THREE from 'three';
 
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 export const lerp = (a, b, t) => a + (b - a) * t;
@@ -40,26 +39,6 @@ export function rgbToHsl(r, g, b) {
 }
 
 /** Lissage adaptatif (type « One Euro » simplifié) : calme à l'arrêt, réactif en mouvement. */
-export class PointFilter {
-  constructor(minA = 0.3, gain = 0.012) {
-    this.minA = minA; this.gain = gain; this.v = null;
-  }
-  reset() { this.v = null; }
-  f(p) {
-    if (!this.v) { this.v = new THREE.Vector2(p.x, p.y); return this.v; }
-    const sp = Math.hypot(p.x - this.v.x, p.y - this.v.y);
-    const a = clamp(this.minA + sp * this.gain, this.minA, 0.92);
-    this.v.x += (p.x - this.v.x) * a;
-    this.v.y += (p.y - this.v.y) * a;
-    return this.v;
-  }
-}
-
-export class Scalar {
-  constructor(v = 0, k = 0.2) { this.v = v; this.k = k; }
-  to(t) { this.v += (t - this.v) * this.k; return this.v; }
-}
-
 export function toast(msg, ms = 2600) {
   const el = document.getElementById('toast');
   if (!el) return;

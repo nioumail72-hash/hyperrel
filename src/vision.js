@@ -1,13 +1,12 @@
-// MediaPipe Tasks Vision : pose (épaules/hanches), visage (468 repères) et mains (gestes).
+// MediaPipe Tasks Vision : sert uniquement à GUIDER la prise de photo (corps entier ? visage de face ?)
+// et à reconnaître le type de photo. Tout tourne dans le navigateur, rien n'est envoyé.
 // Fichiers servis en local (/wasm, /models) quand ils sont présents, sinon repli sur les CDN.
-import { FilesetResolver, PoseLandmarker, FaceLandmarker, HandLandmarker, ImageSegmenter } from '@mediapipe/tasks-vision';
+import { FilesetResolver, PoseLandmarker, FaceLandmarker } from '@mediapipe/tasks-vision';
 
 const G = 'https://storage.googleapis.com/mediapipe-models';
 export const MODELS = {
   pose: ['/models/pose_landmarker_lite.task', `${G}/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task`],
   face: ['/models/face_landmarker.task', `${G}/face_landmarker/face_landmarker/float16/latest/face_landmarker.task`],
-  hand: ['/models/hand_landmarker.task', `${G}/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task`],
-  seg: ['/models/selfie_multiclass_256x256.tflite', `${G}/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite`],
 };
 const WASM_LOCAL = '/wasm';
 const WASM_REMOTE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${__MP_VERSION__}/wasm`;
@@ -42,93 +41,59 @@ async function create(Cls, key, options) {
 
 export class Vision {
   constructor() {
-    this.pose = null; this.face = null; this.hand = null;
-    this.errors = {};
-    this.n = 0;
-    this.ts = { pose: 0, face: 0, hand: 0 };
-    this.last = { pose: null, face: null, hand: null };
-    this.fps = 0; this._f = 0; this._t = performance.now();
+    this.pose = null; this.face = null;
+    this.ts = { pose: 0, face: 0 };
   }
 
-  /** Charge les modèles en parallèle. `onStep(label)` est appelé à chaque modèle prêt. */
-  async init(onStep = () => {}) {
+  /** Charge les deux modèles en parallèle ; un échec n'est pas bloquant (l'app fonctionne sans guidage). */
+  async init() {
     const jobs = [
-      ['pose', () => create(PoseLandmarker, 'pose', { runningMode: 'VIDEO', numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5 }), 'Corps'],
-      ['face', () => create(FaceLandmarker, 'face', { runningMode: 'VIDEO', numFaces: 1, minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.5, minTrackingConfidence: 0.5 }), 'Visage'],
-      ['hand', () => create(HandLandmarker, 'hand', { runningMode: 'VIDEO', numHands: 1, minHandDetectionConfidence: 0.55, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5 }), 'Mains'],
+      ['pose', () => create(PoseLandmarker, 'pose', { runningMode: 'VIDEO', numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5 })],
+      ['face', () => create(FaceLandmarker, 'face', { runningMode: 'VIDEO', numFaces: 1, minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.5, minTrackingConfidence: 0.5 })],
     ];
-    await Promise.all(
-      jobs.map(async ([k, fn, label]) => {
-        try { this[k] = await fn(); onStep(label, true); }
-        catch (e) { this.errors[k] = e; console.warn('[vision]', k, e); onStep(label, false); }
-      })
-    );
+    await Promise.all(jobs.map(async ([k, fn]) => { try { this[k] = await fn(); } catch (e) { console.warn('[vision]', k, e); } }));
     return this;
   }
 
   get ready() { return !!(this.pose || this.face); }
 
-  /** Détecte corps + visage sur une photo fixe (mode IMAGE), puis remet les modèles en mode vidéo. */
+  /** Analyse une image du flux vidéo : `slot` = 'pose' (corps) ou 'face' (visage). Renvoie les repères ou null. */
+  live(video, now, slot) {
+    const lm = this[slot];
+    if (!lm) return null;
+    const ts = Math.max(now, this.ts[slot] + 1);
+    this.ts[slot] = ts;
+    try {
+      const r = lm.detectForVideo(video, ts);
+      return (slot === 'pose' ? r.landmarks?.[0] : r.faceLandmarks?.[0]) || null;
+    } catch (e) { console.warn('[vision]', e); return null; }
+  }
+
+  /** Détecte corps + visage sur une photo fixe. */
   async still(canvas) {
-    const out = { pose: null, face: null };
     const run = async (lm, pick) => {
       if (!lm) return null;
       try {
         await lm.setOptions({ runningMode: 'IMAGE' });
         return pick(lm.detect(canvas));
-      } catch (e) {
-        console.warn('[vision] photo', e);
-        return null;
-      } finally {
-        try { await lm.setOptions({ runningMode: 'VIDEO' }); } catch { /* ignoré */ }
-      }
+      } catch (e) { console.warn('[vision] photo', e); return null; }
+      finally { try { await lm.setOptions({ runningMode: 'VIDEO' }); } catch { /* ignoré */ } }
     };
-    out.pose = await run(this.pose, (r) => (r.landmarks?.[0] ? { lm: r.landmarks[0] } : null));
-    out.face = await run(this.face, (r) => (r.faceLandmarks?.[0] ? { lm: r.faceLandmarks[0] } : null));
-    return out;
+    return {
+      pose: await run(this.pose, (r) => r.landmarks?.[0] || null),
+      face: await run(this.face, (r) => r.faceLandmarks?.[0] || null),
+    };
   }
-
-  /** Un seul modèle par image (tourniquet) pour tenir 30 i/s sur mobile. */
-  process(video, now, want) {
-    this.n++;
-    const seq = [];
-    if (want.pose && this.pose) seq.push('pose');
-    if (want.hand && this.hand) seq.push('hand');
-    if (want.face && this.face) seq.push('face');
-    if (want.hand && this.hand) seq.push('hand');
-    if (!seq.length) return this.last;
-    const slot = seq[this.n % seq.length];
-    const ts = Math.max(now, this.ts[slot] + 1);
-    this.ts[slot] = ts;
-    try {
-      if (slot === 'pose') {
-        const r = this.pose.detectForVideo(video, ts);
-        this.last.pose = r.landmarks?.[0] ? { lm: r.landmarks[0], t: now } : this.fresh(this.last.pose, now);
-      } else if (slot === 'face') {
-        const r = this.face.detectForVideo(video, ts);
-        this.last.face = r.faceLandmarks?.[0] ? { lm: r.faceLandmarks[0], t: now } : this.fresh(this.last.face, now);
-      } else {
-        const r = this.hand.detectForVideo(video, ts);
-        this.last.hand = r.landmarks?.[0] ? { lm: r.landmarks[0], t: now } : this.fresh(this.last.hand, now);
-      }
-    } catch (e) {
-      console.warn('[vision] détection', slot, e);
-    }
-    this._f++;
-    if (now - this._t > 1000) { this.fps = this._f; this._f = 0; this._t = now; }
-    return this.last;
-  }
-
-  /** Garde le dernier résultat ~350 ms (détection intermittente), puis l'oublie. */
-  fresh(prev, now) { return prev && now - prev.t < 350 ? prev : null; }
 }
 
-let segPromise;
-/** Segmenteur multi-classes (fond, cheveux, peau, visage, vêtements) — chargé à la demande. */
-export function getSegmenter() {
-  segPromise ||= create(ImageSegmenter, 'seg', { runningMode: 'IMAGE', outputCategoryMask: true, outputConfidenceMasks: false }).catch((e) => {
-    segPromise = null;
-    throw e;
-  });
-  return segPromise;
+/** Type de photo d'après les repères : corps entier / buste / visage seul / personne introuvable. */
+export function classify({ pose, face }) {
+  const v = (i) => (pose?.[i]?.visibility ?? 0);
+  const inFrame = (i) => pose?.[i] && pose[i].y > 0 && pose[i].y < 1 && pose[i].x > 0 && pose[i].x < 1;
+  const torso = [11, 12, 23, 24].every((i) => v(i) > 0.5 && inFrame(i));
+  const legs = [27, 28].some((i) => v(i) > 0.4 && inFrame(i)) || [25, 26].every((i) => v(i) > 0.5 && inFrame(i));
+  if (torso && legs) return 'full';
+  if (torso) return 'half';
+  if (face) return 'face';
+  return 'none';
 }

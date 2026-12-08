@@ -1,7 +1,5 @@
-// Catalogue intégré : vêtements et perruques dessinés en SVG (originaux, sans droit d'auteur).
-// Les images sont en niveaux de gris « nuancés » : le shader les teinte à la volée.
-import * as THREE from 'three';
-import { mulberry32, canvasFrom } from './util.js';
+// Illustrations SVG originales (sans droit d'auteur) utilisées sur la page d'accueil.
+import { mulberry32 } from './util.js';
 
 const R = (n, d = 1) => (+n).toFixed(d);
 
@@ -186,51 +184,3 @@ export const BUILTIN = [
 ];
 
 export const svgDataUri = (svg) => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-
-export async function rasterize(svg, w = 640, h = 800) {
-  const img = new Image();
-  img.src = svgDataUri(svg);
-  await img.decode();
-  const c = canvasFrom(w, h);
-  c.getContext('2d').drawImage(img, 0, 0, w, h);
-  return c;
-}
-
-/** Luminance moyenne des pixels opaques (référence pour le recolorage). */
-export function meanLuminance(canvas) {
-  const s = canvasFrom(96, Math.max(8, Math.round((96 * canvas.height) / canvas.width)));
-  const ctx = s.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(canvas, 0, 0, s.width, s.height);
-  const d = ctx.getImageData(0, 0, s.width, s.height).data;
-  let sum = 0, n = 0;
-  for (let i = 0; i < d.length; i += 4) {
-    if (d[i + 3] > 200) { sum += (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255; n++; }
-  }
-  return n ? sum / n : 0.6;
-}
-
-export function textureFromCanvas(canvas) {
-  const t = new THREE.CanvasTexture(canvas);
-  t.colorSpace = THREE.NoColorSpace;
-  t.generateMipmaps = true;
-  t.minFilter = THREE.LinearMipmapLinearFilter;
-  t.magFilter = THREE.LinearFilter;
-  t.anisotropy = 4;
-  t.needsUpdate = true;
-  return t;
-}
-
-/** Transforme une définition de catalogue en objet prêt à rendre. */
-export async function prepareItem(def) {
-  const canvas = def.canvas || (await rasterize(def.svg));
-  return {
-    ...def,
-    canvas,
-    texture: textureFromCanvas(canvas),
-    lumBase: meanLuminance(canvas),
-    aspect: canvas.height / canvas.width,
-    tint: def.tint || '#ffffff',
-    tintAmt: def.tintAmt ?? 0,
-    adjust: def.adjust || { scale: 1, dy: 0 },
-  };
-}

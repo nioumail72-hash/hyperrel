@@ -26,8 +26,6 @@ const G = 'https://storage.googleapis.com/mediapipe-models';
 const MODELS = {
   'pose_landmarker_lite.task': `${G}/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task`,
   'face_landmarker.task': `${G}/face_landmarker/face_landmarker/float16/latest/face_landmarker.task`,
-  'hand_landmarker.task': `${G}/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task`,
-  'selfie_multiclass_256x256.tflite': `${G}/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite`,
 };
 
 for (const [name, url] of Object.entries(MODELS)) {

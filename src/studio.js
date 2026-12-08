@@ -1,71 +1,93 @@
-// Studio d'essayage : caméra, IA, scène 3D, catalogue, couleur, gestes, import, looks, photo.
+// Studio d'essayage par IA : 1) photo de la personne  2) article (vêtement / perruque)  3) résultat.
+// La génération se fait côté serveur (voir server/tryon.js) ; ici : prise de photo guidée, import,
+// comparaison avant/après, changement de couleur, empilement de looks, partage.
 import { gsap } from 'gsap';
-import { Stage } from './stage.js';
-import { Vision } from './vision.js';
-import { Gestures } from './gestures.js';
+import { $, $$, toast, canvasFrom, rgbToHsl, hexToRgb, sleep } from './util.js';
+import { Vision, classify } from './vision.js';
+import { imageFromBlob, fetchFromLink, toJpeg } from './importer.js';
 import { ColorSense } from './colorsense.js';
-import { Calibrator } from './calibrate.js';
-import { MockSource } from './mock.js';
-import { BUILTIN, prepareItem, svgDataUri, textureFromCanvas } from './assets.js';
-import { extractItem, fetchFromLink, imageFromBlob, hasAlpha, DEFAULT_CFG } from './importer.js';
-import { $, $$, clamp, toast, canvasFrom, sleep } from './util.js';
+import { evaluateBody, evaluateFace, Stillness } from './guide.js';
+import { saveLook, listLooks, deleteLook } from './looks.js';
 
-const SWATCH = {
-  garment: ['#ff5a2c', '#f2a900', '#c1121f', '#e63983', '#7b2cbf', '#2f6bff', '#0aa59a', '#2e8b57', '#111111', '#f5f1ea', '#8d5b3d', '#a3b18a'],
-  wig: ['#0f0a08', '#2a1b14', '#3a1d12', '#6b2d14', '#a05a2c', '#d6a757', '#e8d9b5', '#b0303a', '#7b2cbf', '#2f6bff', '#e63983', '#7f7f86'],
+// [hex, nom affiché, nom envoyé à l'IA]
+const PALETTE = [
+  ['#111111', 'Noir', 'black'], ['#f4f4f4', 'Blanc', 'white'], ['#d62828', 'Rouge', 'red'], ['#ff7a1a', 'Orange', 'orange'],
+  ['#ffd23f', 'Jaune', 'yellow'], ['#2e9e5b', 'Vert', 'green'], ['#17a2a2', 'Turquoise', 'turquoise'], ['#2457d6', 'Bleu roi', 'royal blue'],
+  ['#7b3fe4', 'Violet', 'purple'], ['#ff5fa2', 'Rose', 'pink'], ['#7a1530', 'Bordeaux', 'burgundy'], ['#d9c3a0', 'Beige', 'beige'], ['#14213d', 'Marine', 'navy blue'],
+];
+const HAIR = [
+  ['#1b1512', 'Noir naturel', 'natural black'], ['#4a2c1a', 'Brun', 'dark brown'], ['#7a3b1f', 'Auburn', 'auburn'], ['#d8b46a', 'Blond', 'golden blonde'],
+  ['#b5522b', 'Cuivré', 'copper'], ['#6b0f2a', 'Bordeaux', 'burgundy'], ['#ff6fa8', 'Rose', 'pink'], ['#2a5bd7', 'Bleu', 'blue'],
+  ['#6a2cff', 'Violet', 'purple'], ['#c9ccd1', 'Argenté', 'silver grey'],
+];
+const TARGET = { tops: 'top', bottoms: 'trousers or skirt', 'one-pieces': 'dress', auto: 'main garment' };
+const MSG = {
+  garment: ['Analyse de ta silhouette…', 'Repérage du vêtement…', 'Ajustement sur ton corps…', 'Calcul des plis et des ombres…', 'Dernières retouches…'],
+  wig: ['Analyse de ton visage…', 'Repérage de la coiffure…', 'Pose de la perruque…', 'Raccord de la ligne des cheveux…', 'Dernières retouches…'],
+  recolor: ['Lecture de la matière…', 'Application de la couleur…', 'Respect des plis et des ombres…', 'Dernières retouches…'],
 };
 
-const LS = { cal: 'hyperrel.cal', looks: 'hyperrel.looks', custom: 'hyperrel.custom' };
-const jget = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
-const jset = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } };
+/** Nom anglais approximatif d'une couleur (pour l'IA) à partir de son code. */
+export function colorNameEn(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  const { h, s, l } = rgbToHsl(r, g, b);
+  if (l < 0.1) return 'black';
+  if (l > 0.93) return 'white';
+  if (s < 0.12) return l < 0.35 ? 'dark grey' : l > 0.7 ? 'light grey' : 'grey';
+  let n;
+  if (h < 15 || h >= 345) n = 'red';
+  else if (h < 40) n = l < 0.38 ? 'brown' : 'orange';
+  else if (h < 65) n = 'yellow';
+  else if (h < 160) n = 'green';
+  else if (h < 200) n = 'turquoise';
+  else if (h < 255) n = l < 0.28 ? 'navy blue' : 'blue';
+  else if (h < 290) n = 'purple';
+  else n = 'pink';
+  return (l > 0.78 ? 'light ' : l < 0.25 && n !== 'navy blue' ? 'dark ' : '') + n;
+}
+
+const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
 
 export class Studio {
   constructor() {
     this.root = $('#studio');
-    this.stage = null;
-    this.vision = null;
-    this.mock = null;
-    this.video = null;
+    this.cfg = { ready: true, mock: false, code: false };
+    this.step = 1;
+    this.shoot = 'body';
+    this.kind = 'garment';
+    this.category = 'auto';
+    this.person = null; // { canvas, url, kind }
+    this.item = null; // { url, name }
+    this.hair = null; // [hex, nom, nomEn]
+    this.col = null; // [hex, nom, nomEn]
+    this.result = null; // { before, after, kind, label }
+    this.history = [];
+    this.catalog = [];
     this.stream = null;
-    this.source = 'live'; // live | photo | demo
-    this.mode = 'garment';
-    this.items = new Map();
-    this.active = { garment: null, wig: null };
-    this.scanning = false;
-    this.photo = null; // { canvas, pose, face }
-    this.running = false;
+    this.busy = false;
+    this.vision = null;
+    this.visionP = null;
     this.bound = false;
-    this.frame = { pose: null, face: null, hand: null };
-    this.calib = null;
-    this.calibDone = null;
+    this.camOn = false;
+    this.still = new Stillness(700, 0.02);
   }
 
   // ───────────────────────── ouverture / fermeture ─────────────────────────
-  async open({ demo = false, photo = false } = {}) {
+  open() {
     this.root.hidden = false;
     document.body.classList.add('studio-open');
     gsap.fromTo(this.root, { clipPath: 'circle(0% at 50% 85%)' }, { clipPath: 'circle(150% at 50% 85%)', duration: 0.9, ease: 'power3.inOut' });
     this.bind();
-    this.setLoader('Démarrage…', 0.05);
-    try {
-      if (!this.stage) this.stage = new Stage($('#stage'));
-      if (!this.items.size) await this.loadCatalog();
-      if (demo) await this.startDemo();
-      else if (photo) await this.startPhoto();
-      else await this.startCamera();
-    } catch (e) {
-      console.error(e);
-      this.fail(e);
-      return;
-    }
-    this.hideLoader();
-    this.start();
+    this.warmVision();
+    this.loadConfig();
+    this.loadCatalog();
+    this.refreshLooks();
+    this.go(this.person ? this.step : 1);
   }
 
   close() {
-    this.running = false;
-    this.stopStream();
-    this.calib?.close();
+    this.stopCamera();
+    this.closeScan();
     gsap.to(this.root, {
       clipPath: 'circle(0% at 50% 85%)', duration: 0.6, ease: 'power3.inOut',
       onComplete: () => { this.root.hidden = true; document.body.classList.remove('studio-open'); this.root.style.clipPath = ''; },
@@ -73,614 +95,560 @@ export class Studio {
     this.onClose?.();
   }
 
-  stopStream() {
+  warmVision() {
+    this.visionP ||= new Vision().init().then((v) => { this.vision = v; this.visionDone = true; return v; }).catch(() => { this.visionDone = true; return null; });
+    return this.visionP;
+  }
+
+  async loadConfig() {
+    try {
+      const r = await fetch('/api/config', { cache: 'no-store' });
+      this.cfg = await r.json();
+    } catch { /* serveur statique : on laisse les valeurs par défaut */ }
+    $('#mock-badge').hidden = !this.cfg.mock;
+    $('#code-wrap').hidden = !this.cfg.code;
+    if (this.cfg.code) $('#code').value = localStorage.getItem('hyperrel.code') || '';
+    this.checkGo();
+  }
+
+  async loadCatalog() {
+    if (this.catalogLoaded) return;
+    this.catalogLoaded = true;
+    try {
+      const r = await fetch('/catalog.json', { cache: 'no-store' });
+      const j = await r.json();
+      this.catalog = (Array.isArray(j) ? j : []).filter((x) => x && x.src).map((x) => ({ ...x, k: x.kind === 'wig' ? 'wig' : 'garment' }));
+    } catch { this.catalog = []; }
+    this.renderCatalog();
+  }
+
+  // ───────────────────────── navigation ─────────────────────────
+  go(n) {
+    this.step = n;
+    $$('[data-p]').forEach((s) => { s.hidden = +s.dataset.p !== n; });
+    $$('#stepper li').forEach((li) => {
+      const k = +li.dataset.s;
+      li.classList.toggle('on', k === n);
+      li.classList.toggle('done', k < n);
+    });
+    if (this.camOn) return;
+    if (n === 3 && this.result) this.showResult(false);
+    else if (this.person) this.showPerson();
+    else this.setView('empty');
+    $('#pip').hidden = !(n === 2 && this.item);
+    if (n === 2) { this.setKind(this.kind); this.checkGo(); }
+  }
+
+  setView(m) {
+    $('#v-empty').hidden = m !== 'empty';
+    $('#cam').hidden = m !== 'camera';
+    $('#v-photo').hidden = m !== 'photo';
+    $('#cmp').hidden = m !== 'result';
+    $('#guide').hidden = m !== 'camera';
+    $('#shutter').hidden = m !== 'camera';
+    if (m === 'empty') this.setAr(3, 4);
+  }
+  setAr(w, h) { $('#vbox').style.setProperty('--ar', (w / h).toFixed(4)); }
+
+  showPerson() {
+    const p = this.person;
+    $('#v-photo').src = p.url;
+    this.setAr(p.canvas.width, p.canvas.height);
+    this.setView('photo');
+  }
+
+  // ───────────────────────── étape 1 : la photo ─────────────────────────
+  async startCamera() {
+    if (!navigator.mediaDevices?.getUserMedia) { toast('Caméra indisponible ici : utilise « Galerie » ou « Selfie ».'); return; }
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 1280 } }, audio: false });
+    } catch (e) {
+      toast(e.name === 'NotAllowedError' ? 'Caméra refusée : autorise-la dans le navigateur, ou utilise « Galerie ».' : 'Caméra introuvable : utilise « Galerie ».', 4200);
+      return;
+    }
+    const cam = $('#cam');
+    cam.srcObject = this.stream;
+    await cam.play().catch(() => {});
+    await new Promise((r) => (cam.videoWidth ? r() : cam.addEventListener('loadedmetadata', r, { once: true })));
+    this.setAr(cam.videoWidth, cam.videoHeight);
+    this.setView('camera');
+    $('#g-body').hidden = this.shoot !== 'body';
+    $('#g-face').hidden = this.shoot !== 'face';
+    this.camOn = true;
+    this.cd = null;
+    this.still.reset();
+    this.warmVision();
+    this.last = 0;
+    requestAnimationFrame(this.loop);
+  }
+
+  loop = (now) => {
+    if (!this.camOn) return;
+    requestAnimationFrame(this.loop);
+    const guide = $('#guide'), msg = $('#gmsg');
+    if (!this.vision?.ready) {
+      msg.textContent = this.visionDone ? 'Guide indisponible : cadre-toi et appuie sur le bouton' : 'Chargement du guide… tu peux déjà prendre la photo';
+      guide.classList.remove('ok');
+      return;
+    }
+    if (now - this.last < 70) return;
+    this.last = now;
+    const lm = this.vision.live($('#cam'), now, this.shoot === 'body' ? 'pose' : 'face');
+    const ev = (this.shoot === 'body' ? evaluateBody : evaluateFace)(lm);
+    guide.classList.toggle('ok', ev.ok);
+    const steady = ev.ok && this.still.update(ev.key, now);
+    if (!ev.ok) this.still.reset();
+
+    if (this.cd) {
+      if (!ev.ok) {
+        this.bad ??= now;
+        if (now - this.bad > 600) this.cancelCount();
+      } else this.bad = null;
+      if (this.cd) {
+        const n = 3 - Math.floor((now - this.cd) / 1000);
+        if (n <= 0) { this.capture(); return; }
+        this.setCount(n);
+        msg.textContent = 'Ne bouge pas…';
+        return;
+      }
+    }
+    msg.textContent = ev.ok && !steady ? 'Parfait — ne bouge plus' : ev.msg;
+    if (steady) { this.cd = now; this.bad = null; }
+  };
+
+  setCount(n) {
+    const c = $('#gcount');
+    if (c.textContent !== String(n)) {
+      c.textContent = n;
+      c.hidden = false;
+      gsap.fromTo(c, { scale: 1.5, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.45, ease: 'back.out(2)' });
+    }
+  }
+  cancelCount() { this.cd = null; this.bad = null; const c = $('#gcount'); c.hidden = true; c.textContent = ''; this.still.reset(); }
+
+  stopCamera() {
+    this.camOn = false;
+    this.cancelCount();
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
+    const cam = $('#cam');
+    if (cam) cam.srcObject = null;
   }
 
-  setLoader(text, p) {
-    const L = $('#loader');
-    L.hidden = false;
-    $('#loader-text').textContent = text;
-    $('#loader-bar i').style.transform = `scaleX(${clamp(p, 0, 1)})`;
-    $('#loader-actions').innerHTML = '';
-  }
-  hideLoader() {
-    const L = $('#loader');
-    gsap.to(L, { opacity: 0, duration: 0.4, onComplete: () => { L.hidden = true; L.style.opacity = ''; } });
-  }
-
-  fail(e) {
-    this.setLoader(e.userMessage || 'Impossible de démarrer.', 0);
-    const a = $('#loader-actions');
-    a.innerHTML = `<button class="btn" id="ld-photo">Essayer sur une photo</button><button class="btn ghost" id="ld-retry">Réessayer</button>`;
-    $('#ld-photo').onclick = () => this.open({ photo: true });
-    $('#ld-retry').onclick = () => this.open();
+  capture() {
+    const cam = $('#cam');
+    if (!cam.videoWidth) return;
+    const s = Math.min(1, 1280 / Math.max(cam.videoWidth, cam.videoHeight));
+    const c = canvasFrom(cam.videoWidth * s, cam.videoHeight * s);
+    c.getContext('2d').drawImage(cam, 0, 0, c.width, c.height); // image non miroir
+    gsap.fromTo('#flash', { opacity: 0.95 }, { opacity: 0, duration: 0.5 });
+    this.stopCamera();
+    this.usePerson(c);
   }
 
-  // ───────────────────────── sources ─────────────────────────
-  async startCamera() {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw Object.assign(new Error('no-media'), { userMessage: 'Ton navigateur ne permet pas l’accès caméra (HTTPS requis).' });
+  async usePerson(canvas) {
+    this.person = { canvas, url: toJpeg(canvas), kind: 'unknown' };
+    this.history = [];
+    this.result = null;
+    this.item = null;
+    $('#pip').hidden = true;
+    this.showPerson();
+    this.go(1);
+    this.showInfo('Analyse de la photo…');
+    const v = await Promise.race([this.warmVision(), sleep(7000).then(() => null)]);
+    if (this.person?.canvas !== canvas) return;
+    if (v?.ready) this.person.kind = classify(await v.still(canvas));
+    this.renderPersonInfo();
+  }
+
+  showInfo(text, warn = false) {
+    const el = $('#p1-info');
+    el.textContent = text;
+    el.classList.toggle('warn', warn);
+    el.hidden = false;
+    $('#p1-next').hidden = false;
+    this.checkConsent();
+  }
+  renderPersonInfo() {
+    const T = {
+      full: ['✓ Photo en pied détectée : vêtements et perruques possibles. (Pour une perruque, une photo plus rapprochée donne un meilleur résultat.)', false],
+      half: ['✓ Photo à mi-corps : idéale pour les hauts et les perruques. Pour un pantalon ou une robe, prends une photo en pied.', false],
+      face: ['✓ Visage détecté : parfait pour les perruques. Les vêtements demandent une photo du buste ou en pied.', false],
+      none: ['Je ne détecte personne sur cette photo. L’IA risque de mal travailler : reprends-la de face, bien éclairée.', true],
+      unknown: ['Analyse locale indisponible : tu peux continuer, l’IA fera de son mieux.', false],
+    };
+    const [t, w] = T[this.person.kind];
+    this.showInfo(t, w);
+    this.kind = this.person.kind === 'face' ? 'wig' : 'garment';
+  }
+  checkConsent() { $('#btn-to2').disabled = !$('#consent').checked || !this.person; }
+
+  async onPersonFile(file) {
+    if (!file) return;
+    try { this.usePerson(await imageFromBlob(file)); } catch (e) { toast(e.message); }
+  }
+
+  // ───────────────────────── étape 2 : l'article ─────────────────────────
+  setKind(k) {
+    this.kind = k;
+    $$('#kind-seg button').forEach((b) => b.classList.toggle('on', b.dataset.k === k));
+    $('#opt-garment').hidden = k !== 'garment';
+    $('#opt-wig').hidden = k !== 'wig';
+    this.renderCatalog();
+    this.checkGo();
+  }
+
+  /** Message bloquant (ou non) selon le type de photo et le type d'article. */
+  compat() {
+    const pk = this.person?.kind;
+    if (this.kind === 'garment') {
+      if (pk === 'face') return { block: true, text: 'Ta photo est un portrait : pour essayer un vêtement, reprends une photo du buste ou en pied.' };
+      if (pk === 'half' && ['bottoms', 'one-pieces'].includes(this.category)) return { block: true, text: 'Photo à mi-corps : une robe ou un pantalon demandent une photo en pied.' };
     }
-    this.setLoader('Autorise la caméra…', 0.15);
-    try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
-    } catch (e) {
-      const denied = e.name === 'NotAllowedError' || e.name === 'SecurityError';
-      throw Object.assign(e, { userMessage: denied ? 'Caméra refusée. Autorise-la dans ton navigateur, ou teste la démo.' : 'Aucune caméra disponible sur cet appareil.' });
-    }
-    const v = this.video || (this.video = Object.assign(document.createElement('video'), { playsInline: true, muted: true, autoplay: true }));
-    v.srcObject = this.stream;
-    await v.play();
-    await new Promise((r) => (v.videoWidth ? r() : v.addEventListener('loadedmetadata', r, { once: true })));
-    this.source = 'live';
-    this.stage.setSource({ el: v, kind: 'video', w: v.videoWidth, h: v.videoHeight });
-    this.stage.setMirror(true);
-    this.gest.mirror = true;
-
-    try { await this.ensureVision(); } catch (e) { this.stopStream(); throw e; }
-    if (!this.vision.hand) toast('Gestes de la main indisponibles — la souris/le doigt fonctionnent.');
+    if (this.kind === 'wig' && pk === 'full') return { block: false, text: 'Astuce : sur une photo en pied, le visage est petit. Une photo plus rapprochée donne une perruque plus fidèle.' };
+    return null;
   }
 
-  /** Charge (ou recharge après un échec) les modèles IA. */
-  async ensureVision() {
-    if (this.vision && !this.vision.ready) this.vision = null;
-    if (!this.vision) {
-      this.setLoader('Chargement de l’IA (corps, visage, mains)…', 0.45);
-      this.vision = new Vision();
-      let done = 0;
-      await this.vision.init(() => this.setLoader('Chargement de l’IA…', 0.45 + 0.15 * ++done));
-    }
-    if (!this.vision.ready) {
-      throw Object.assign(new Error('models'), { userMessage: 'Les modèles IA n’ont pas pu être chargés (connexion ?).' });
-    }
+  checkGo() {
+    const c = this.compat();
+    const warn = $('#p2-warn');
+    let text = c?.text || '';
+    let block = !!c?.block;
+    if (!this.cfg.ready) { text = 'L’essayage IA n’est pas encore activé sur ce site (le propriétaire doit ajouter la clé FAL_KEY sur Railway).'; block = true; }
+    warn.textContent = text;
+    warn.hidden = !text;
+    $('#btn-go').disabled = !this.item || block || this.busy;
   }
 
-  /** Essayage sur une photo de la personne (galerie ou selfie) : pas de caméra en direct. */
-  async startPhoto() {
-    this.stopStream();
-    this.source = 'photo';
-    this.stage.setMirror(false);
-    await this.ensureVision();
-    this.hideLoader();
-    if (!this.photo) this.showPhotoPicker();
+  async setItem(canvas, name = '') {
+    this.item = { url: toJpeg(canvas, 1280, 0.9), name };
+    $('#pip-img').src = this.item.url;
+    $('#pip').hidden = this.step !== 2;
+    gsap.fromTo('#pip', { scale: 0.6, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.5, ease: 'back.out(2)' });
+    this.checkGo();
   }
 
-  showPhotoPicker(msg = '') {
-    $('#photo-msg').textContent = msg;
-    $('#photo-pick').hidden = false;
+  async onItemFile(file) {
+    if (!file) return;
+    try { await this.setItem(await imageFromBlob(file), file.name); } catch (e) { toast(e.message); }
   }
 
-  async usePhoto(file) {
-    const msg = $('#photo-msg');
-    msg.textContent = 'Analyse de la photo…';
-    try {
-      await this.ensureVision();
-      const canvas = await imageFromBlob(file);
-      const r = await this.vision.still(canvas);
-      if (!r.pose && !r.face) { msg.textContent = 'Je ne vois personne sur cette photo. Essaie une photo de face, bien éclairée.'; return; }
-      this.photo = { canvas, pose: r.pose?.lm || null, face: r.face?.lm || null };
-      this.setSourceMode('photo', { mirror: false });
-      $('#photo-pick').hidden = true;
-      this.hideLoader();
-      if (this.mode === 'garment' && !r.pose) toast('Corps non détecté : essaie une photo plus en retrait, ou passe aux perruques.');
-      else if (this.mode === 'wig' && !r.face) toast('Visage non détecté : essaie une photo de face.');
-      else toast('Photo prête — choisis un article, glisse pour tourner');
-    } catch (e) {
-      console.warn(e);
-      msg.textContent = e.userMessage || 'Photo illisible, essaie une autre image.';
-    }
+  async onLink() {
+    const btn = $('#btn-link'), input = $('#item-link');
+    if (!input.value.trim()) return;
+    btn.disabled = true; btn.textContent = '…';
+    try { await this.setItem(await fetchFromLink(input.value), 'lien'); input.value = ''; }
+    catch (e) { toast(e.message || 'Lien illisible', 4200); }
+    finally { btn.disabled = false; btn.textContent = 'Charger'; }
   }
 
-  async startDemo() {
-    this.stopStream();
-    this.mock = this.mock || new MockSource();
-    this.source = 'demo';
-    this.stage.setSource({ el: this.mock.canvas, kind: 'canvas', w: this.mock.w, h: this.mock.h });
-    this.stage.setMirror(false);
-    this.gest.mirror = false;
-    toast('Mode démo : un mannequin simulé. Utilise la caméra pour de vrai.');
-  }
-
-  // ───────────────────────── catalogue ─────────────────────────
-  async loadCatalog() {
-    const defs = [...BUILTIN];
-    for (const c of jget(LS.custom, [])) {
-      try {
-        const img = new Image(); img.src = c.data; await img.decode();
-        const canvas = canvasFrom(img.naturalWidth, img.naturalHeight); canvas.getContext('2d').drawImage(img, 0, 0);
-        defs.push({ id: c.id, name: c.name, kind: c.kind, canvas, cfg: c.cfg, tint: c.tint, tintAmt: c.tintAmt, custom: true });
-      } catch { /* ignoré */ }
-    }
-    try {
-      const r = await fetch('/catalog.json', { cache: 'no-cache' });
-      if (r.ok && (r.headers.get('content-type') || '').includes('json')) {
-        for (const d of await r.json()) {
-          try {
-            const img = new Image(); img.crossOrigin = 'anonymous'; img.src = d.src; await img.decode();
-            const canvas = canvasFrom(img.naturalWidth, img.naturalHeight); canvas.getContext('2d').drawImage(img, 0, 0);
-            defs.push({ id: 'cat-' + d.id, name: d.name, kind: d.kind, canvas, cfg: d.cfg || DEFAULT_CFG[d.kind], tint: d.tint || '#ffffff', tintAmt: d.tintAmt ?? 0, price: d.price });
-          } catch { /* ignoré */ }
-        }
-      }
-    } catch { /* pas de catalogue marchand */ }
-    for (const d of defs) this.items.set(d.id, await prepareItem(d));
-    this.buildCatalogUI();
-  }
-
-  kindsOf(mode) { return mode === 'wig' ? ['wig'] : ['top', 'dress']; }
-
-  buildCatalogUI() {
+  renderCatalog() {
+    const list = this.catalog.filter((x) => x.k === this.kind);
+    $('#cat-wrap').hidden = !list.length;
     const row = $('#cat-row');
-    const list = [...this.items.values()].filter((i) => this.kindsOf(this.mode).includes(i.kind));
-    const slot = this.mode === 'wig' ? 'wig' : 'garment';
-    row.innerHTML =
-      `<button class="card none ${this.active[slot] ? '' : 'on'}" data-id="" aria-label="Aucun"><span class="thumb"><i>∅</i></span><b>Aucun</b></button>` +
-      list.map((it) => `<button class="card ${this.active[slot]?.id === it.id ? 'on' : ''}" data-id="${it.id}"><span class="thumb"><img alt="" src="${it.svg ? svgDataUri(it.svg) : it.canvas.toDataURL('image/webp', 0.6)}"></span><b>${it.name}</b></button>`).join('') +
-      `<button class="card add" id="btn-import"><span class="thumb"><i>＋</i></span><b>Importer</b></button>`;
-    $('#btn-import').onclick = () => this.openImport();
-    $$('.card[data-id]', row).forEach((b) => (b.onclick = () => this.select(b.dataset.id)));
-    gsap.from('#cat-row .card', { y: 14, opacity: 0, duration: 0.4, stagger: 0.03, ease: 'power2.out' });
-    this.refreshColorUI();
+    row.replaceChildren(...list.map((x) => {
+      const el = document.createElement('button');
+      el.className = 'card';
+      const t = document.createElement('div'); t.className = 'thumb';
+      const im = document.createElement('img'); im.src = x.src; im.alt = ''; im.loading = 'lazy'; t.append(im);
+      const b = document.createElement('b'); b.textContent = x.name || '';
+      el.append(t, b);
+      el.onclick = async () => {
+        try {
+          const r = await fetch(x.src);
+          await this.setItem(await imageFromBlob(await r.blob()), x.name);
+          if (x.category && ['auto', 'tops', 'bottoms', 'one-pieces'].includes(x.category)) this.setCategory(x.category);
+          $$('#cat-row .card').forEach((c) => c.classList.toggle('on', c === el));
+        } catch { toast('Article indisponible'); }
+      };
+      return el;
+    }));
   }
 
-  select(id) {
-    const slot = this.mode === 'wig' ? 'wig' : 'garment';
-    if (!id) {
-      this.stage.clearSlot(slot);
-      this.active[slot] = null;
-    } else {
-      const it = this.items.get(id);
-      if (!it) return;
-      // un haut remplace une robe et inversement (même emplacement)
-      this.stage.setItem(it);
-      this.active[slot] = it;
+  setCategory(c) {
+    this.category = c;
+    $$('#cat-chips button').forEach((b) => b.classList.toggle('on', b.dataset.c === c));
+    this.checkGo();
+  }
+
+  // ───────────────────────── génération ─────────────────────────
+  async call(payload, kindKey) {
+    if (this.busy) return null;
+    this.busy = true;
+    this.checkGo();
+    const gen = $('#gen'), bar = $('#gen-bar'), msgEl = $('#gen-msg');
+    gen.hidden = false;
+    const msgs = MSG[kindKey];
+    let i = 0;
+    msgEl.textContent = msgs[0];
+    const timer = setInterval(() => { i = Math.min(i + 1, msgs.length - 1); msgEl.textContent = msgs[i]; }, 3200);
+    gsap.fromTo(bar, { scaleX: 0.04 }, { scaleX: 0.92, duration: 40, ease: 'power2.out' });
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), 130_000);
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      const code = this.cfg.code ? $('#code').value.trim() : '';
+      if (code) headers['x-access-code'] = code;
+      const r = await fetch('/api/tryon', { method: 'POST', headers, body: JSON.stringify(payload), signal: ctrl.signal });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        if (j.code === 'code') { $('#code-wrap').hidden = false; $('#code').focus(); }
+        throw new Error(j.error || 'La génération a échoué.');
+      }
+      if (this.cfg.code && code) localStorage.setItem('hyperrel.code', code);
+      gsap.to(bar, { scaleX: 1, duration: 0.3 });
+      await sleep(250);
+      return j.image;
+    } catch (e) {
+      toast(e.name === 'AbortError' ? 'Trop long, réessaie.' : e.message, 5200);
+      return null;
+    } finally {
+      clearInterval(timer); clearTimeout(to);
+      gsap.killTweensOf(bar);
+      gen.hidden = true;
+      this.busy = false;
+      this.checkGo();
     }
-    $$('#cat-row .card[data-id]').forEach((b) => b.classList.toggle('on', b.dataset.id === (this.active[slot]?.id || '')));
-    this.refreshColorUI();
-    this.refreshAdjustUI();
   }
 
-  cur() { return this.active[this.mode === 'wig' ? 'wig' : 'garment']; }
-
-  setMode(mode) {
-    this.mode = mode;
-    $$('#mode-seg button').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
-    this.buildCatalogUI();
-    this.refreshAdjustUI();
-    toast(mode === 'wig' ? 'Perruques : le visage est suivi en direct' : 'Vêtements : place-toi à ~1,5 m');
+  async tryOn() {
+    if (!this.person || !this.item || this.busy) return;
+    const k = this.kind;
+    const payload = { kind: k, person: this.person.url, item: this.item.url };
+    let label;
+    if (k === 'garment') { payload.category = this.category; label = TARGET[this.category]; }
+    else {
+      label = 'hair (wig)';
+      if (this.hair) { payload.color = this.hair[0]; payload.colorName = this.hair[2]; }
+    }
+    const after = await this.call(payload, k);
+    if (!after) return;
+    this.history = [];
+    this.result = { before: this.person.url, after, kind: k, label };
+    this.go(3);
+    this.showResult(true);
   }
+
+  async recolor() {
+    if (!this.result || !this.col) return;
+    const prev = this.result;
+    const after = await this.call({ kind: 'recolor', person: prev.after, color: this.col[0], colorName: this.col[2], target: prev.label }, 'recolor');
+    if (!after) return;
+    this.history.push(prev);
+    this.result = { ...prev, after };
+    this.showResult(true);
+  }
+
+  undo() {
+    const p = this.history.pop();
+    if (!p) return;
+    this.result = p;
+    this.showResult(false);
+  }
+
+  async showResult(reveal) {
+    const r = this.result;
+    $('#cmp-before').src = r.before;
+    const after = $('#cmp-after');
+    after.src = r.after;
+    try { await after.decode(); } catch { /* ignoré */ }
+    this.setAr(after.naturalWidth || 3, after.naturalHeight || 4);
+    this.setView('result');
+    $('#pip').hidden = true;
+    $('#btn-undo').hidden = !this.history.length;
+    $('#res-note').textContent = this.cfg.mock ? 'Mode test : la photo n’est pas modifiée (aucune IA appelée).' : 'Glisse sur l’image pour comparer avant / après.';
+    if (reveal) {
+      const o = { v: 4 };
+      this.setCmp(4);
+      this.reveal = gsap.to(o, { v: 100, duration: 1.6, delay: 0.25, ease: 'power2.inOut', onUpdate: () => this.setCmp(o.v) });
+    } else this.setCmp(100);
+  }
+  setCmp(pct) { $('#cmp').style.setProperty('--x', `${Math.max(0, Math.min(100, pct))}%`); this.cmpX = pct; }
 
   // ───────────────────────── couleur ─────────────────────────
-  refreshColorUI() {
-    const sw = $('#sw');
-    sw.innerHTML = SWATCH[this.mode === 'wig' ? 'wig' : 'garment'].map((c) => `<button style="--c:${c}" data-c="${c}" aria-label="${c}"></button>`).join('');
-    $$('#sw button').forEach((b) => (b.onclick = () => this.setColor(b.dataset.c)));
-    const it = this.cur();
-    $('#tint-amt').value = Math.round((it?.tintAmt ?? 0) * 100);
-    $('#col-pick').value = it?.tint || '#ffffff';
-    $('#tint-amt').disabled = !it;
-  }
-
-  setColor(hex, { announce = false } = {}) {
-    const it = this.cur();
-    if (!it) { toast('Choisis d’abord un article'); return; }
-    it.tint = hex;
-    if (it.tintAmt < 0.05) it.tintAmt = 0.9;
-    this.stage.applyTint(it);
-    $('#tint-amt').value = Math.round(it.tintAmt * 100);
+  setColor(hex, name, nameEn) {
+    this.col = [hex, name || hex, nameEn || colorNameEn(hex)];
     $('#col-pick').value = hex;
-    $$('#sw button').forEach((b) => b.classList.toggle('on', b.dataset.c === hex));
-    if (announce) {
-      const r = $('#reticle');
-      gsap.fromTo(r, { scale: 1.25 }, { scale: 1, duration: 0.5, ease: 'back.out(3)' });
-      toast('Couleur appliquée : ' + hex.toUpperCase());
-    }
+    $$('#res-sw button').forEach((b) => b.classList.toggle('on', b.dataset.h === hex));
+    $('#btn-recolor').disabled = this.busy;
   }
 
-  setScanning(on) {
-    this.scanning = on;
-    $('#btn-scan').classList.toggle('on', on);
-    $('#reticle').hidden = !on;
-    if (on) {
-      if (this.source !== 'live') { toast('Le scanner utilise la caméra : passe en mode caméra.'); this.setScanning(false); return; }
-      this.colorSense.reset();
-      toast('Présente un objet de couleur dans le viseur, ne bouge pas ~1 s');
-    }
-  }
-
-  // ───────────────────────── réglages ─────────────────────────
-  refreshAdjustUI() {
-    const it = this.cur();
-    $('#adj-scale').value = Math.round((it?.adjust.scale ?? 1) * 100);
-    $('#adj-dy').value = Math.round((it?.adjust.dy ?? 0) * 100);
-    $('#adj-scale').disabled = $('#adj-dy').disabled = !it;
-  }
-
-  // ───────────────────────── import ─────────────────────────
-  openImport() {
-    const dlg = $('#dlg-import');
-    this.imp = { canvas: null, kind: this.mode === 'wig' ? 'wig' : 'top', mode: 'person', tol: 42 };
-    $('#imp-link').value = '';
-    $('#imp-msg').textContent = '';
-    $('#imp-preview').innerHTML = '<span>Aucune image</span>';
-    $('#imp-add').disabled = true;
-    this.syncImportChips();
-    dlg.showModal?.() ?? dlg.setAttribute('open', '');
-  }
-
-  syncImportChips() {
-    $$('#imp-kind button').forEach((b) => b.classList.toggle('on', b.dataset.k === this.imp.kind));
-    $$('#imp-how button').forEach((b) => b.classList.toggle('on', b.dataset.h === this.imp.mode));
-    $('#imp-tol-wrap').hidden = this.imp.mode !== 'flat';
-  }
-
-  async setImportImage(canvas) {
-    this.imp.canvas = canvas;
-    this.imp.mode = hasAlpha(canvas) ? 'alpha' : (this.imp.kind === 'wig' ? 'person' : this.imp.mode);
-    this.syncImportChips();
-    await this.runExtract();
-  }
-
-  async runExtract() {
-    const o = this.imp;
-    if (!o.canvas) return;
-    const msg = $('#imp-msg');
-    msg.textContent = o.mode === 'person' ? 'Analyse IA en cours…' : 'Détourage…';
-    $('#imp-add').disabled = true;
+  async openScan() {
     try {
-      const r = await extractItem(o.canvas, { kind: o.kind, mode: o.mode, tol: o.tol });
-      o.result = r;
-      const pv = $('#imp-preview');
-      pv.innerHTML = '';
-      const c = r.canvas;
-      const img = new Image();
-      img.src = c.toDataURL('image/png');
-      pv.appendChild(img);
-      msg.textContent = o.mode === 'person' ? 'Vérifie le résultat. Sinon essaie « Fond uni » ou une photo plus nette.' : 'Résultat prêt.';
-      $('#imp-add').disabled = false;
-    } catch (e) {
-      console.warn(e);
-      o.result = null;
-      $('#imp-preview').innerHTML = '<span>—</span>';
-      msg.textContent = o.mode === 'person' && !this.vision?.ready
-        ? 'L’extraction IA a besoin du modèle de segmentation (connexion requise).'
-        : e.message || 'Extraction impossible.';
-    }
+      this.scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+    } catch { toast('Caméra indisponible pour le scanner.'); return; }
+    const v = $('#scan-video');
+    v.srcObject = this.scanStream;
+    await v.play().catch(() => {});
+    $('#scan').hidden = false;
+    const ret = $('#reticle');
+    const sense = new ColorSense(
+      (hex) => { this.setColor(hex); this.closeScan(); toast('Couleur captée — appuie sur « Appliquer »'); },
+      (p, live) => { ret.style.setProperty('--p', p); ret.style.setProperty('--live', live); }
+    );
+    const tick = (t) => {
+      if (!this.scanStream) return;
+      sense.update(v, t);
+      this.scanRaf = requestAnimationFrame(tick);
+    };
+    this.scanRaf = requestAnimationFrame(tick);
+  }
+  closeScan() {
+    cancelAnimationFrame(this.scanRaf);
+    this.scanStream?.getTracks().forEach((t) => t.stop());
+    this.scanStream = null;
+    const s = $('#scan');
+    if (s) s.hidden = true;
   }
 
-  async addImported() {
-    const { result, kind } = this.imp;
-    if (!result) return;
-    const id = 'my-' + Date.now().toString(36);
-    const name = kind === 'wig' ? 'Ma perruque' : kind === 'dress' ? 'Ma robe' : 'Mon haut';
-    const item = await prepareItem({ id, name, kind, canvas: result.canvas, cfg: result.cfg, tint: '#ffffff', tintAmt: 0, custom: true });
-    this.items.set(id, item);
-    // sauvegarde (réduite) pour la prochaine visite
-    const sm = canvasFrom(Math.min(512, result.canvas.width), (Math.min(512, result.canvas.width) * result.canvas.height) / result.canvas.width);
-    sm.getContext('2d').drawImage(result.canvas, 0, 0, sm.width, sm.height);
-    const list = jget(LS.custom, []).slice(-9);
-    list.push({ id, name, kind, cfg: result.cfg, tint: '#ffffff', tintAmt: 0, data: sm.toDataURL('image/webp', 0.8) });
-    if (!jset(LS.custom, list)) toast('Article ajouté (stockage local plein : il ne sera pas gardé).');
-    $('#dlg-import').close?.();
-    this.setMode(kind === 'wig' ? 'wig' : 'garment');
-    this.select(id);
-    toast('Ajouté — ajuste la taille dans l’onglet « Ajuster »');
+  // ───────────────────────── partage / looks ─────────────────────────
+  async finalBlob() {
+    const img = await loadImg(this.result.after);
+    const c = canvasFrom(img.naturalWidth, img.naturalHeight);
+    const x = c.getContext('2d');
+    x.drawImage(img, 0, 0);
+    const fs = Math.max(16, Math.round(c.width * 0.035));
+    x.font = `800 ${fs}px Syne, Arial Black, sans-serif`;
+    x.textAlign = 'right';
+    x.fillStyle = 'rgba(255,255,255,.88)';
+    x.shadowColor = 'rgba(0,0,0,.55)'; x.shadowBlur = fs * 0.3;
+    x.fillText('hyperrel', c.width - fs * 0.6, c.height - fs * 0.6);
+    return new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
   }
-
-  // ───────────────────────── looks / photo ─────────────────────────
-  async shoot() {
-    const c = this.stage.capture('hyperrel');
-    const f = $('#flash');
-    gsap.fromTo(f, { opacity: 0.9 }, { opacity: 0, duration: 0.45, ease: 'power2.out' });
-    const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
-    this.lastShot = { canvas: c, blob };
-    const dlg = $('#dlg-shot');
-    $('#shot-img').src = URL.createObjectURL(blob);
-    dlg.showModal?.() ?? dlg.setAttribute('open', '');
-  }
-
-  async shareShot() {
-    const { blob } = this.lastShot || {};
-    if (!blob) return;
-    const file = new File([blob], 'mon-look-hyperrel.jpg', { type: 'image/jpeg' });
-    try {
-      if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: 'Mon look', text: 'Mon essayage sur Hyperrel' }); return; }
-    } catch (e) { if (e.name === 'AbortError') return; }
-    this.downloadShot();
-  }
-
-  downloadShot() {
-    const { blob } = this.lastShot || {};
-    if (!blob) return;
+  async download() {
+    const b = await this.finalBlob();
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = 'mon-look-hyperrel.jpg'; a.click();
-    toast('Photo enregistrée');
+    a.href = URL.createObjectURL(b);
+    a.download = 'hyperrel-look.jpg';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   }
-
-  saveLook() {
-    const c = this.lastShot?.canvas || this.stage.capture('');
-    const t = canvasFrom(160, (160 * c.height) / c.width);
-    t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
-    const snap = (it) => it && { id: it.id, tint: it.tint, tintAmt: it.tintAmt, adjust: { ...it.adjust } };
-    const looks = jget(LS.looks, []);
-    looks.unshift({ at: Date.now(), thumb: t.toDataURL('image/jpeg', 0.7), garment: snap(this.active.garment), wig: snap(this.active.wig) });
-    jset(LS.looks, looks.slice(0, 12));
-    this.renderLooks();
-    toast('Look enregistré');
-  }
-
-  renderLooks() {
-    const looks = jget(LS.looks, []);
-    const box = $('#looks-list');
-    box.innerHTML = looks.length
-      ? looks.map((l, i) => `<button class="look" data-i="${i}"><img alt="" src="${l.thumb}"></button>`).join('')
-      : '<p class="muted">Aucun look enregistré. Prends une photo puis « Enregistrer ».</p>';
-    $$('#looks-list .look').forEach((b) => (b.onclick = () => this.applyLook(looks[+b.dataset.i])));
-  }
-
-  applyLook(l) {
-    for (const slot of ['garment', 'wig']) {
-      const s = l[slot];
-      const it = s && this.items.get(s.id);
-      if (it) {
-        Object.assign(it, { tint: s.tint, tintAmt: s.tintAmt, adjust: { ...s.adjust } });
-        this.stage.setItem(it); this.stage.applyTint(it); this.active[slot] = it;
-      } else if (!s) { this.stage.clearSlot(slot); this.active[slot] = null; }
+  async share() {
+    const b = await this.finalBlob();
+    const f = new File([b], 'hyperrel-look.jpg', { type: 'image/jpeg' });
+    if (navigator.canShare?.({ files: [f] })) {
+      try { await navigator.share({ files: [f], title: 'Mon look Hyperrel', text: 'Essayé avec Hyperrel' }); return; }
+      catch (e) { if (e.name === 'AbortError') return; }
     }
-    this.buildCatalogUI(); this.refreshAdjustUI();
-    toast('Look appliqué');
+    this.download();
+  }
+  async saveLook() {
+    const r = this.result;
+    const img = await loadImg(r.after);
+    const s = 360 / img.naturalWidth;
+    const c = canvasFrom(360, img.naturalHeight * s);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    try {
+      await saveLook({ id: String(Date.now()), ts: Date.now(), thumb: c.toDataURL('image/jpeg', 0.75), before: r.before, after: r.after, kind: r.kind, label: r.label });
+      toast('Look gardé ★');
+      this.refreshLooks();
+    } catch { toast('Impossible d’enregistrer sur cet appareil'); }
+  }
+  async refreshLooks() {
+    const list = await listLooks();
+    $('#looks-wrap').hidden = !list.length;
+    $('#looks').replaceChildren(...list.map((l) => {
+      const d = document.createElement('div'); d.className = 'look';
+      const im = document.createElement('img'); im.src = l.thumb; im.alt = 'Look enregistré';
+      im.onclick = () => { this.result = { before: l.before, after: l.after, kind: l.kind, label: l.label }; this.history = []; this.go(3); this.showResult(false); };
+      const x = document.createElement('button'); x.className = 'x'; x.textContent = '✕'; x.setAttribute('aria-label', 'Supprimer');
+      x.onclick = async (e) => { e.stopPropagation(); await deleteLook(l.id); this.refreshLooks(); };
+      d.append(im, x);
+      return d;
+    }));
   }
 
-  // ───────────────────────── mode photo (modèle réel) ─────────────────────────
-  setSourceMode(mode, { mirror } = {}) {
-    const btn = $('#btn-photo');
-    if (mode === 'photo') {
-      if (!this.photo) { this.showPhotoPicker(); return; }
-      this.source = 'photo';
-      const c = this.photo.canvas;
-      this.stage.setSource({ el: c, kind: 'canvas', w: c.width, h: c.height });
-      if (mirror !== undefined) this.stage.setMirror(mirror);
-      this.gest.stop();
-      btn.classList.add('on'); btn.textContent = 'Caméra';
-    } else if (this.stream || !this.mock) {
-      btn.classList.remove('on'); btn.textContent = 'Ma photo';
-      if (this.stream) {
-        this.source = 'live';
-        this.stage.setSource({ el: this.video, kind: 'video', w: this.video.videoWidth, h: this.video.videoHeight });
-        this.stage.setMirror(true);
-      } else {
-        this.setLoader('Démarrage de la caméra…', 0.2);
-        this.startCamera().then(() => this.hideLoader()).catch((e) => { this.hideLoader(); toast(e.userMessage || 'Caméra indisponible'); });
-      }
-    } else if (this.mock) {
-      this.source = 'demo';
-      this.stage.setSource({ el: this.mock.canvas, kind: 'canvas', w: this.mock.w, h: this.mock.h });
-      btn.classList.remove('on'); btn.textContent = 'Ma photo';
-    }
+  /** Le résultat devient la nouvelle photo de départ (pour empiler perruque + robe, etc.). */
+  async stack() {
+    if (!this.result) return;
+    const img = await loadImg(this.result.after);
+    const c = canvasFrom(img.naturalWidth, img.naturalHeight);
+    c.getContext('2d').drawImage(img, 0, 0);
+    this.person = { canvas: c, url: this.result.after, kind: this.person?.kind || 'unknown' };
+    this.item = null;
+    $('#pip').hidden = true;
+    this.hair = null;
+    this.result = null; this.history = [];
+    this.kind = this.kind === 'garment' ? 'wig' : 'garment';
+    this.go(2);
+    toast('Ce look devient ta nouvelle photo de départ');
   }
 
-  // ───────────────────────── calibrage ─────────────────────────
-  openCalib() {
-    if (this.source === 'demo') { toast('Le calibrage demande la caméra.'); return; }
-    if (this.source === 'photo' || !this.stream) { toast('Le calibrage se fait avec la caméra en direct.'); this.setSourceMode('live'); return; }
-    this.calib.open(this.mode === 'wig' ? 'face' : 'upper');
-  }
-
-  grabShot() {
-    const v = this.video;
-    if (!v?.videoWidth) return null;
-    const c = canvasFrom(v.videoWidth, v.videoHeight);
-    c.getContext('2d').drawImage(v, 0, 0);
-    const f = this.vision.last;
-    return { canvas: c, pose: f.pose?.lm ? f.pose.lm.map((p) => ({ ...p })) : null, face: f.face?.lm ? f.face.lm.map((p) => ({ x: p.x, y: p.y, z: p.z })) : null };
-  }
-
-  // ───────────────────────── liaisons UI ─────────────────────────
+  // ───────────────────────── événements ─────────────────────────
   bind() {
     if (this.bound) return;
     this.bound = true;
-
-    this.gest = new Gestures({
-      rotate: (d) => this.stage?.rotateBy(d),
-      release: (v) => this.stage?.spin(v),
-      swipe: (dir) => this.cycle(dir),
-      fist: (p) => this.fistRing(p),
-      capture: () => this.shoot(),
-      cursor: (c) => this.cursor(c),
-    });
-    this.colorSense = new ColorSense(
-      (hex) => this.setColor(hex, { announce: true }),
-      (p, live) => { const r = $('#reticle'); r.style.setProperty('--p', p); r.style.setProperty('--live', live); }
-    );
-    this.calib = new Calibrator($('#calib'), {
-      getFrame: () => this.frame,
-      grabShot: () => this.grabShot(),
-      flash: () => gsap.fromTo($('#flash'), { opacity: 0.9 }, { opacity: 0, duration: 0.45 }),
-      onModeChosen: (m) => this.setMode(m === 'face' ? 'wig' : 'garment'),
-      onCancel: () => {},
-      onDone: (res, opt) => {
-        this.photo = res.shots[0] || null;
-        if (opt?.photo && this.photo) this.setSourceMode('photo');
-        this.cal = res;
-        if (res.skin) {
-          jset(LS.cal, { skin: res.skin, size: res.size, mode: res.mode });
-          this.showSuggest(res.skin.palette);
-        }
-        toast('Modèle prêt — choisis un article');
-      },
-    });
-
     $('#st-back').onclick = () => this.close();
-    $$('#mode-seg button').forEach((b) => (b.onclick = () => this.setMode(b.dataset.mode)));
-    $('#btn-mirror').onclick = () => { this.stage.setMirror(!this.stage.mirror); this.gest.mirror = this.stage.mirror; };
-    $('#btn-photo').onclick = () => this.setSourceMode(this.source === 'photo' ? 'live' : 'photo');
-    const onPhoto = async (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) await this.usePhoto(f); };
-    $('#photo-file').onchange = onPhoto;
-    $('#photo-selfie').onchange = onPhoto;
-    $('#photo-close').onclick = () => { $('#photo-pick').hidden = true; };
-    $('#btn-newphoto').onclick = () => this.showPhotoPicker();
-    $('#btn-shot').onclick = () => this.shoot();
-    $('#btn-recal').onclick = () => this.openCalib();
-    $('#btn-scan').onclick = () => this.setScanning(!this.scanning);
-    $('#col-pick').oninput = (e) => this.setColor(e.target.value);
-    $('#tint-amt').oninput = (e) => { const it = this.cur(); if (!it) return; it.tintAmt = e.target.value / 100; this.stage.applyTint(it); };
-    $('#adj-scale').oninput = (e) => { const it = this.cur(); if (it) it.adjust.scale = e.target.value / 100; };
-    $('#adj-dy').oninput = (e) => { const it = this.cur(); if (it) it.adjust.dy = e.target.value / 100; };
-    $('#btn-yaw').onclick = () => this.stage.resetYaw();
-    $('#btn-spin').onclick = () => this.stage.spin(0.09);
-    const cmp = $('#btn-compare');
-    const hold = (v) => { if (this.stage) this.stage.hideItems = v; };
-    cmp.onpointerdown = () => hold(true);
-    for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) cmp.addEventListener(ev, () => hold(false));
-    $('#btn-save-look').onclick = () => this.saveLook();
-    $$('#tabs button').forEach((b) => (b.onclick = () => {
-      $$('#tabs button').forEach((x) => x.classList.toggle('on', x === b));
-      $$('.tabpane').forEach((p) => (p.hidden = p.id !== 'tab-' + b.dataset.t));
-      if (b.dataset.t === 'looks') this.renderLooks();
+
+    // étape 1
+    $$('#shoot-mode button').forEach((b) => (b.onclick = () => {
+      this.shoot = b.dataset.m;
+      $$('#shoot-mode button').forEach((x) => x.classList.toggle('on', x === b));
+      if (this.camOn) { $('#g-body').hidden = this.shoot !== 'body'; $('#g-face').hidden = this.shoot !== 'face'; this.cancelCount(); }
     }));
+    $('#btn-cam').onclick = () => { if (!this.camOn) this.startCamera(); };
+    $('#shutter').onclick = () => this.capture();
+    $('#file-person').onchange = (e) => { const f = e.target.files?.[0]; e.target.value = ''; this.onPersonFile(f); };
+    $('#file-selfie').onchange = (e) => { const f = e.target.files?.[0]; e.target.value = ''; this.onPersonFile(f); };
+    const consent = $('#consent');
+    consent.checked = localStorage.getItem('hyperrel.consent') === '1';
+    consent.onchange = () => { localStorage.setItem('hyperrel.consent', consent.checked ? '1' : '0'); this.checkConsent(); };
+    $('#btn-retake').onclick = () => { this.person = null; this.result = null; this.item = null; $('#p1-info').hidden = true; $('#p1-next').hidden = true; this.setView('empty'); };
+    $('#btn-to2').onclick = () => { if (this.person) this.go(2); };
 
-    // Glisser au doigt / à la souris = rotation
-    const st = $('#stage');
-    let drag = null;
-    st.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('.calib, button, input, label')) return; // ne pas voler les clics des surcouches
-      drag = { x: e.clientX, v: 0 };
-      st.setPointerCapture(e.pointerId);
-    });
-    st.addEventListener('pointermove', (e) => {
-      if (!drag) return;
-      const d = ((e.clientX - drag.x) / st.clientWidth) * Math.PI * 1.6;
-      drag.x = e.clientX; drag.v = drag.v * 0.5 + d * 0.5;
-      this.stage.rotateBy(d);
-    });
-    const end = () => { if (drag) { this.stage.spin(drag.v); drag = null; } };
-    st.addEventListener('pointerup', end); st.addEventListener('pointercancel', end);
-    st.addEventListener('dblclick', () => this.stage.resetYaw());
-
-    // Import
-    const dlg = $('#dlg-import');
-    $('#imp-close').onclick = () => dlg.close?.() ?? dlg.removeAttribute('open');
-    $('#imp-file').onchange = async (e) => { const f = e.target.files?.[0]; if (f) { try { await this.setImportImage(await imageFromBlob(f)); } catch { $('#imp-msg').textContent = 'Image illisible.'; } } e.target.value = ''; };
-    $('#imp-go').onclick = async () => {
-      $('#imp-msg').textContent = 'Récupération…';
-      try { await this.setImportImage(await fetchFromLink($('#imp-link').value)); } catch (e) { $('#imp-msg').textContent = e.message; }
-    };
-    $$('#imp-kind button').forEach((b) => (b.onclick = async () => { this.imp.kind = b.dataset.k; if (b.dataset.k === 'wig' && this.imp.mode === 'flat') this.imp.mode = 'person'; this.syncImportChips(); await this.runExtract(); }));
-    $$('#imp-how button').forEach((b) => (b.onclick = async () => { this.imp.mode = b.dataset.h; this.syncImportChips(); await this.runExtract(); }));
-    let tolT;
-    $('#imp-tol').oninput = (e) => { this.imp.tol = +e.target.value; clearTimeout(tolT); tolT = setTimeout(() => this.runExtract(), 160); };
-    $('#imp-add').onclick = () => this.addImported();
-    const dz = $('#imp-drop');
-    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('over'); });
-    dz.addEventListener('dragleave', () => dz.classList.remove('over'));
-    dz.addEventListener('drop', async (e) => { e.preventDefault(); dz.classList.remove('over'); const f = e.dataTransfer.files?.[0]; if (f) await this.setImportImage(await imageFromBlob(f)); });
-    window.addEventListener('paste', async (e) => {
-      if (!dlg.open) return;
+    // étape 2
+    $$('#kind-seg button').forEach((b) => (b.onclick = () => this.setKind(b.dataset.k)));
+    $$('#cat-chips button').forEach((b) => (b.onclick = () => this.setCategory(b.dataset.c)));
+    $('#file-item').onchange = (e) => { const f = e.target.files?.[0]; e.target.value = ''; this.onItemFile(f); };
+    $('#btn-link').onclick = () => this.onLink();
+    $('#item-link').onkeydown = (e) => { if (e.key === 'Enter') this.onLink(); };
+    const drop = $('#drop');
+    ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+    drop.addEventListener('drop', (e) => this.onItemFile(e.dataTransfer?.files?.[0]));
+    document.addEventListener('paste', (e) => {
+      if (this.root.hidden || this.step !== 2) return;
       const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith('image/'));
-      if (f) await this.setImportImage(await imageFromBlob(f));
+      if (f) this.onItemFile(f);
     });
+    $('#hair-sw').replaceChildren(...[null, ...HAIR].map((h) => {
+      const b = document.createElement('button');
+      if (h) { b.style.setProperty('--c', h[0]); b.title = h[1]; } else { b.className = 'none on'; b.textContent = '∅'; b.title = 'Garder la couleur d’origine'; }
+      b.onclick = () => { this.hair = h; $$('#hair-sw button').forEach((x) => x.classList.toggle('on', x === b)); };
+      return b;
+    }));
+    $('#btn-back1').onclick = () => this.go(1);
+    $('#btn-go').onclick = () => this.tryOn();
 
-    // Photo
-    const sd = $('#dlg-shot');
-    $('#shot-close').onclick = () => sd.close?.() ?? sd.removeAttribute('open');
-    $('#shot-share').onclick = () => this.shareShot();
-    $('#shot-dl').onclick = () => this.downloadShot();
-    $('#shot-save').onclick = () => { this.saveLook(); sd.close?.(); };
+    // étape 3
+    $('#res-sw').replaceChildren(...PALETTE.map((c) => {
+      const b = document.createElement('button');
+      b.style.setProperty('--c', c[0]); b.dataset.h = c[0]; b.title = c[1];
+      b.onclick = () => this.setColor(c[0], c[1], c[2]);
+      return b;
+    }));
+    $('#col-pick').oninput = (e) => this.setColor(e.target.value);
+    $('#btn-scan').onclick = () => this.openScan();
+    $('#scan-close').onclick = () => this.closeScan();
+    $('#btn-recolor').onclick = () => this.recolor();
+    $('#btn-dl').onclick = () => this.download();
+    $('#btn-share').onclick = () => this.share();
+    $('#btn-save').onclick = () => this.saveLook();
+    $('#btn-undo').onclick = () => this.undo();
+    $('#btn-stack').onclick = () => this.stack();
+    $('#btn-again').onclick = () => { this.item = null; this.result = null; this.history = []; $('#pip').hidden = true; this.go(2); };
+    $('#btn-newphoto').onclick = () => { this.person = null; this.result = null; this.item = null; this.history = []; $('#p1-info').hidden = true; $('#p1-next').hidden = true; this.go(1); };
 
-    const cal = jget(LS.cal, null);
-    if (cal?.skin) this.showSuggest(cal.skin.palette);
-  }
-
-  showSuggest(palette) {
-    const box = $('#suggest');
-    box.hidden = false;
-    $('#suggest div').innerHTML = palette.map((c) => `<button style="--c:${c}" data-c="${c}" aria-label="${c}"></button>`).join('');
-    $$('#suggest button').forEach((b) => (b.onclick = () => this.setColor(b.dataset.c)));
-  }
-
-  cycle(dir) {
-    const slot = this.mode === 'wig' ? 'wig' : 'garment';
-    const list = [...this.items.values()].filter((i) => this.kindsOf(this.mode).includes(i.kind));
-    if (!list.length) return;
-    const i = list.findIndex((x) => x.id === this.active[slot]?.id);
-    const n = list[(i + dir + list.length) % list.length];
-    this.select(n.id);
-    toast(n.name);
-    const row = $('#cat-row .card.on');
-    row?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
-  }
-
-  cursor(c) {
-    const el = $('#hand-cursor');
-    if (!c) { el.classList.remove('show'); return; }
-    el.classList.add('show');
-    el.classList.toggle('pinch', c.pinching);
-    el.classList.toggle('open', c.open);
-    el.style.left = c.x * 100 + '%';
-    el.style.top = c.y * 100 + '%';
-  }
-
-  fistRing(p) {
-    const el = $('#hand-cursor');
-    el.style.setProperty('--fist', p);
-  }
-
-  // ───────────────────────── boucle ─────────────────────────
-  start() {
-    if (this.running) return;
-    this.running = true;
-    this.buildCatalogUI();
-    if (!this.active.garment && !this.active.wig) { this.select(this.mode === 'wig' ? 'afro' : 'tee'); }
-    this.refreshAdjustUI();
-    if (!this.cal && this.source === 'live') {
-      const stored = jget(LS.cal, null);
-      if (!stored) this.openCalib();
-    }
-    const loop = (now) => {
-      if (!this.running) return;
-      requestAnimationFrame(loop);
-      this.step(now);
-    };
-    requestAnimationFrame(loop);
-  }
-
-  step(now) {
-    let frame = this.frame;
-    if (this.source === 'live' && this.vision && this.video.readyState >= 2) {
-      const calibrating = this.calib.state === 'run';
-      const want = {
-        pose: !!this.active.garment || (calibrating && this.calib.mode !== 'face') || this.mode === 'garment',
-        face: !!this.active.wig || calibrating || this.mode === 'wig',
-        hand: !calibrating && !!this.vision.hand,
-      };
-      const r = this.vision.process(this.video, now, want);
-      frame = this.frame = { pose: r.pose, face: r.face, hand: r.hand };
-      if (!calibrating) this.gest.update(r.hand, now);
-      if (this.scanning) this.colorSense.update(this.video, now);
-    } else if (this.source === 'demo') {
-      frame = this.frame = this.mock.frame(now);
-    } else if (this.source === 'photo') {
-      frame = this.photo
-        ? { pose: this.photo.pose ? { lm: this.photo.pose } : null, face: this.photo.face ? { lm: this.photo.face } : null }
-        : { pose: null, face: null };
-    }
-    this.calib.update(now);
-    this.stage.update(frame);
-    this.stage.render();
-    this.hud(frame);
-  }
-
-  hud(frame) {
-    const slotNeeds = this.mode === 'wig' ? 'face' : 'body';
-    const ok = this.stage.status[slotNeeds];
-    const hint = $('#track-hint');
-    const show = !ok && this.cur() && this.calib.state !== 'run';
-    if (hint.hidden === show) hint.hidden = !show;
-    if (show) hint.textContent = this.mode === 'wig' ? 'Montre ton visage à la caméra' : 'Place-toi face caméra : épaules et hanches visibles';
+    // curseur avant / après
+    const cmp = $('#cmp');
+    let drag = false;
+    const move = (e) => { const r = cmp.getBoundingClientRect(); this.reveal?.kill(); this.setCmp(((e.clientX - r.left) / r.width) * 100); };
+    cmp.addEventListener('pointerdown', (e) => { drag = true; cmp.setPointerCapture(e.pointerId); move(e); });
+    cmp.addEventListener('pointermove', (e) => { if (drag) move(e); });
+    ['pointerup', 'pointercancel'].forEach((ev) => cmp.addEventListener(ev, () => { drag = false; }));
+    document.addEventListener('keydown', (e) => {
+      if (this.root.hidden || this.step !== 3 || !/^Arrow(Left|Right)$/.test(e.key)) return;
+      this.setCmp((this.cmpX ?? 100) + (e.key === 'ArrowLeft' ? -6 : 6));
+    });
   }
 }

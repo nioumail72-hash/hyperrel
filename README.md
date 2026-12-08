@@ -1,86 +1,88 @@
 # Hyperrel
 
-Essayage virtuel interactif dans le navigateur : **vêtements, perruques et tresses** posés en direct sur le corps et le visage, couleur changeable à la volée, modèle qu'on fait tourner de la main. Sans appli, sans compte. Les photos restent sur l'appareil.
+Essayage virtuel **par IA** dans le navigateur : on prend une photo de soi (ou on la charge), on ajoute la photo d'un **vêtement** ou d'une **perruque** (image, capture TikTok, lien), et une IA de diffusion génère la photo de la personne habillée — rendu réaliste, comme FitRoom. Ensuite : comparaison avant/après, changement de couleur (palette, sélecteur ou **scanner couleur** à la caméra), empilement de looks (perruque puis robe…), partage WhatsApp.
 
-Stack : **Three.js** (rendu), **GSAP** + **Lenis** (animations, défilement fluide), **MediaPipe Tasks Vision** (corps, visage, mains, segmentation), Vite, Express.
+Stack : Vite + JS vanilla, **GSAP** + **Lenis** (animations), **MediaPipe** (guide de prise de photo, 100 % dans le navigateur), Express, et l'API **fal.ai** pour la génération.
+
+## Comment ça marche
+
+1. **Photo** — caméra guidée (silhouette, « recule », « centre-toi », compte à rebours quand tu ne bouges plus) ou galerie/selfie. MediaPipe reconnaît le type de photo : corps entier, mi-corps, visage seul. Les vêtements sont bloqués sur un simple portrait ; les perruques sont recommandées sur un visage.
+2. **Article** — fichier, glisser-déposer, coller (Ctrl+V), lien d'image, lien TikTok (miniature) ou page web (`og:image`), ou catalogue boutique.
+3. **Résultat** — le serveur appelle l'IA :
+   - vêtements → `fal-ai/fashn/tryon/v1.6` (modèle d'essayage dédié),
+   - perruques et changements de couleur → `fal-ai/nano-banana/edit` (édition d'image guidée par la photo de référence + consigne).
+   
+   Les modèles sont modifiables par variables d'environnement.
+
+## Configuration (obligatoire pour la production)
+
+Sans clé IA, l'app s'affiche mais « Essayer » est désactivé avec un message explicite.
+
+| Variable | Rôle |
+|---|---|
+| `FAL_KEY` | Clé API [fal.ai](https://fal.ai) (Dashboard → API Keys), avec du crédit sur le compte. **Obligatoire.** |
+| `ACCESS_CODE` | Code d'accès demandé aux visiteurs. **Recommandé** : sans lui, n'importe qui qui trouve ton lien dépense ton crédit. |
+| `DAILY_LIMIT` | Plafond de générations par jour pour tout le site (défaut `150`). |
+| `IP_LIMIT` | Générations max par visiteur et par heure (défaut `8`). |
+| `TRYON_MODEL` | Modèle d'essayage de vêtements (défaut `fal-ai/fashn/tryon/v1.6`). |
+| `EDIT_MODEL` | Modèle d'édition pour perruques/couleurs (défaut `fal-ai/nano-banana/edit`). |
+| `TRYON_MOCK=1` | Mode test : renvoie la photo d'origine sans appeler l'IA (aucun coût) — pour tester l'interface. |
+
+Coût indicatif : le modèle d'essayage FASHN est facturé environ **0,075 $ par génération** sur fal.ai ; l'édition d'image (perruques, couleurs) coûte de l'ordre de **0,04 $**. Vérifie les prix actuels sur [fal.ai/pricing](https://fal.ai/pricing). Chaque changement de couleur est une nouvelle génération.
 
 ## Lancer en local
 
 ```bash
 npm install
-npm run dev        # http://localhost:3000  (Vite en middleware + API)
+cp .env.example .env     # puis renseigne FAL_KEY (ou mets TRYON_MOCK=1)
+npm run dev              # http://localhost:3000
 ```
 
-La caméra exige HTTPS, sauf sur `localhost`. Pas de webcam ? Ouvre `http://localhost:3000/?demo=1` (développement) : un mannequin simulé. Pour une vraie personne sans caméra en direct : `?photo=1` (essayage sur une photo).
-
-`npm run build` puis `npm start` pour la version de production.
-
-## Ce que fait l'app
-
-| Fonction | Comment |
-|---|---|
-| **Calibrage guidé** | Pose MediaPipe → « avance / recule / au centre », immobilité détectée, compte à rebours, 3 photos (face, gauche, droite). |
-| **Modèle réel** | La photo de face + ses repères servent de modèle : mode **Photo** pour essayer sans bouger. |
-| **Teinte & palette** | Teinte de peau estimée sur les joues → 6 couleurs suggérées (indicatif). Taille de vêtement indicative si la taille en cm est donnée (corps entier). |
-| **Essayage en direct** | Épaules/hanches → vêtement ; contour du visage + nez → perruque (suit la rotation de la tête). |
-| **Couleur instantanée** | Le shader garde la luminance (plis, ombres) et la teinte : pastilles, sélecteur libre, intensité. |
-| **Scanner couleur** | On présente un objet dans le viseur ~1 s : sa couleur est appliquée. |
-| **Gestes** | Pincer + glisser = tourner (avec inertie) · main ouverte, balayage = article suivant · poing 1 s = photo. Souris/doigt : glisser = tourner, double-clic = de face. |
-| **Import** | Fichier, glisser-déposer, coller (Ctrl+V), lien d'image, lien TikTok (miniature via oEmbed), page web (`og:image`). Extraction : IA locale (vêtements/cheveux d'une photo portée), fond uni, ou PNG déjà détouré. |
-| **Partage** | Photo avec filigrane, partage natif (WhatsApp…) ou téléchargement ; looks enregistrés localement. |
+La caméra exige HTTPS, sauf sur `localhost`. `npm run build` puis `npm start` pour la production.
 
 ## Déployer sur Railway
 
 1. Railway → *New Project* → *Deploy from GitHub repo* → `hyperrel`.
-2. Rien à configurer : `railway.json` définit le build (`npm run build`), le démarrage (`npm start`) et la sonde `/healthz`. Railway fournit le HTTPS (obligatoire pour la caméra).
-3. *Settings → Networking → Generate Domain* (ou ton domaine perso).
+2. *Variables* : ajoute `FAL_KEY` et `ACCESS_CODE` (et éventuellement `DAILY_LIMIT`).
+3. *Settings → Networking → Generate Domain*. Railway fournit le HTTPS (requis pour la caméra). `railway.json` définit build, démarrage et sonde `/healthz`.
 
-Au build, `scripts/prepare-assets.mjs` copie le WASM de MediaPipe et télécharge les 4 modèles (~25 Mo) dans `public/` : ils sont ensuite servis par ton propre domaine (plus rapide, indépendant des CDN). Si le téléchargement échoue, l'app retombe sur les CDN au runtime.
+Au build, `scripts/prepare-assets.mjs` copie le WASM de MediaPipe et télécharge 2 petits modèles (corps, visage) dans `public/` ; si le téléchargement échoue, l'app retombe sur les CDN au runtime, et si même cela échoue, le guide de prise de vue est simplement désactivé (le bouton photo manuel reste disponible).
 
-## Catalogue marchand (`public/catalog.json`)
-
-Une boutique peut ajouter ses articles, sans toucher au code :
+## Catalogue boutique (`public/catalog.json`)
 
 ```json
 [
-  { "id": "perruque-1", "name": "Lace front 24\"", "kind": "wig",
-    "src": "/catalog/perruque-1.png", "tint": "#2a1b14", "tintAmt": 0 },
-  { "id": "robe-wax-3", "name": "Robe wax Adjamé", "kind": "dress",
-    "src": "/catalog/robe-wax-3.png", "price": "18 000 FCFA",
-    "cfg": { "shoulderU": 0.4, "topV": 0.06, "hipV": 0.5 } }
+  { "id": "robe-wax-3", "name": "Robe wax Adjamé", "kind": "garment", "category": "one-pieces",
+    "src": "/catalog/robe-wax-3.jpg", "price": "18 000 FCFA" },
+  { "id": "lace-24", "name": "Lace front 24\"", "kind": "wig", "src": "/catalog/lace-24.jpg" }
 ]
 ```
 
-`kind` : `top`, `dress` ou `wig`. Images PNG **détourées** (fond transparent), vue de face.
-Réglages `cfg` : vêtements → `shoulderU` (largeur épaules / largeur image), `topV` (hauteur de la ligne d'épaules), `hipV` (hauteur des hanches) ; perruques → `faceWu`, `faceHv`, `faceCV` (taille et centre de l'ouverture du visage).
+`kind` : `garment` ou `wig` · `category` (vêtements) : `auto`, `tops`, `bottoms`, `one-pieces`. Images : article bien visible, fond uni de préférence.
+
+## Sécurité et vie privée
+
+- La photo et l'image de l'article sont envoyées au serveur Hyperrel puis à fal.ai uniquement pour générer l'image ; Hyperrel ne les enregistre pas. L'interface demande le consentement avant de continuer. Les looks « gardés » restent sur l'appareil (IndexedDB).
+- Garde-fous : plafond journalier et par visiteur, code d'accès, validation du format réel des images, taille maximale, import de liens protégé contre le SSRF.
+- Ne mets pas de photos de mineurs ou de tiers sans leur accord.
+
+## Limites honnêtes
+
+- Le résultat est **généré** : détails fins (logos, paillettes, motifs très denses) parfois imparfaits, comme chez tous les outils de ce type. Une photo de face, nette, bien éclairée change tout.
+- Il y a 5 à 30 secondes d'attente par génération ; ce n'est pas du temps réel.
+- Plus de rotation du modèle à la main ni de rendu en direct : ces idées demandent un modèle 3D ou de la vidéo générée, pistes pour une prochaine version.
 
 ## Structure
 
 ```
-server/index.js      Express : statiques, /api/image (proxy anti-CORS, garde SSRF), /api/resolve (TikTok/og:image), /healthz
-scripts/             prépare WASM + modèles
-src/main.js          page d'accueil (GSAP, Lenis, curseur, boutons magnétiques)
-src/studio.js        orchestration du studio (caméra, boucle, UI, import, looks)
-src/stage.js         scène Three.js orthographique + ancrage sur les repères
-src/wrap.js          maillage vêtement (face/dos) et perruque (cylindre) + shader de recolorage
-src/vision.js        MediaPipe : pose, visage, mains, segmentation
-src/calibrate.js     calibrage guidé, teinte de peau, palette, taille
-src/gestures.js      gestes de la main
-src/colorsense.js    scanner couleur
-src/importer.js      import et extraction d'articles
-src/assets.js        vêtements et perruques SVG intégrés (originaux)
-src/mock.js          mode démo (mannequin simulé)
+index.html          page d'accueil + studio (3 étapes)
+src/main.js         animations GSAP/Lenis, ouverture du studio
+src/studio.js       flux photo → article → résultat, avant/après, couleur, looks
+src/guide.js        règles du guide de prise de vue (corps / visage, immobilité)
+src/vision.js       MediaPipe (pose, visage) + classification du type de photo
+src/importer.js     import d'images (fichier, lien, TikTok)
+src/colorsense.js   scanner couleur
+src/looks.js        looks enregistrés (IndexedDB)
+server/index.js     Express : statique, import de liens, sécurité
+server/tryon.js     /api/tryon : appel fal.ai, limites de coût, validation
 ```
-
-## Limites connues (volontairement honnêtes)
-
-- Les articles sont des **images 2D déformées** sur le corps (pas de simulation de tissu) : très convaincant de face et en légère rotation, moins en vue de côté. Les manches et la jupe sont plates.
-- Le dos d'un vêtement est l'image de face en miroir, assombrie : l'IA ne devine pas le vrai dos.
-- Le corps n'occulte pas le vêtement (un bras levé passe *sous* l'article). Piste : masque de segmentation des bras.
-- La teinte de peau et la taille sont des **estimations indicatives** (éclairage, objectif, posture).
-- Instagram bloque la lecture automatique des liens : enregistrer l'image ou faire une capture d'écran, puis l'importer. TikTok donne la miniature de la vidéo.
-- L'extraction IA travaille sur un masque 256×256 : bords un peu doux ; un fond uni ou un PNG détouré donne un meilleur résultat.
-
-## Pistes
-
-Occlusion des bras, vrais modèles 3D (glTF) pour les perruques, panier/WhatsApp commande, widget `<iframe>` pour boutiques, mode multi-articles, hébergement des catalogues par boutique.

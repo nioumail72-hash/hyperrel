@@ -3,7 +3,7 @@ import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
 import { Studio } from './studio.js';
-import { BUILTIN, svgDataUri } from './assets.js';
+import { BUILTIN, svgDataUri } from './art.js';
 import { $, $$ } from './util.js';
 
 gsap.registerPlugin(ScrollTrigger);
@@ -86,14 +86,10 @@ ScrollTrigger.create({ start: 80, onUpdate: (s) => $('#nav').classList.toggle('s
 // Studio
 const studio = new Studio();
 studio.onClose = () => lenis.start();
-const launch = (opts) => { lenis.stop(); studio.open(opts); };
-$$('[data-open]').forEach((b) => b.addEventListener('click', () => launch({})));
-$$('[data-photo]').forEach((b) => b.addEventListener('click', () => launch({ photo: true })));
+const launch = () => { lenis.stop(); studio.open(); };
+$$('[data-open]').forEach((b) => b.addEventListener('click', launch));
 
-// Paramètres d'URL : ?studio=1 (caméra) · ?photo=1 (sur une photo) · ?demo=1 (mannequin simulé, développement)
-const q = new URLSearchParams(location.search);
-if (q.has('demo')) launch({ demo: true });
-else if (q.has('photo')) launch({ photo: true });
-else if (q.has('studio')) launch({});
+// ?studio=1 ouvre directement le studio (liens partagés, tests)
+if (new URLSearchParams(location.search).has('studio')) launch();
 
 window.__hyperrel = studio; // pratique pour le débogage

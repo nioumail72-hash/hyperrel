@@ -1,8 +1,10 @@
 // Serveur Hyperrel : fichiers statiques + deux petits endpoints utilitaires.
 //   GET /api/resolve?url=…  → trouve l'image d'un lien TikTok / page web (oEmbed, og:image)
 //   GET /api/image?url=…    → relaie une image distante (évite le blocage CORS), avec garde anti-SSRF
+//   POST /api/tryon         → essayage par IA (voir server/tryon.js)
 //   GET /healthz            → sonde pour Railway
 // En dev : `npm run dev` (Vite en middleware, un seul port).
+import './env.js';
 import express from 'express';
 import http from 'node:http';
 import https from 'node:https';
@@ -11,6 +13,7 @@ import net from 'node:net';
 import zlib from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { registerTryon } from './tryon.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -151,6 +154,7 @@ app.use((req, res, next) => {
 });
 
 app.get('/healthz', (_req, res) => res.type('text').send('ok'));
+registerTryon(app, { safeGet });
 
 app.get('/api/image', rateLimit(40), async (req, res) => {
   try {
